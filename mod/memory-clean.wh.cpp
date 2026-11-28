@@ -1410,6 +1410,7 @@ struct Widget {
     IconStyle style{};
     const Palette* palette = nullptr;
     bool hover = false;
+    bool column = false;  // the icons stand one above the other, as in a tray that is a column
     Handlers handlers;  // root's
 };
 std::vector<std::unique_ptr<Widget>> g_widgets;  // taskbar thread
@@ -1429,7 +1430,32 @@ std::wstring TipOf(Meter m) {
                   Gb(g_mem.total).c_str());
 }
 
+// Whether the tray holding `element` stacks its parts in a column, as the taskbar's does at a
+// screen's side (a StackPanel turned to vertical).
+bool InColumnTray(const wux::FrameworkElement& element) {
+    auto stack = Parent(element).try_as<wuxc::StackPanel>();
+    return stack && stack.Orientation() == wuxc::Orientation::Vertical;
+}
+
+// Lays the icons side by side in a tray that runs along the taskbar, one over the other in a
+// tray that is a column. In the column each icon gets a 32 tall cell, centred, as the
+// other add-ons' widgets are 32 tall, so the icons keep their rhythm. Checked on every
+// paint, so a taskbar turned to or from a side re-lays the widget at once.
+void LayoutWidget(Widget& w) {
+    if (!Parent(w.root)) return;
+    bool column = InColumnTray(w.root);
+    if (column == w.column) return;
+    w.column = column;
+    constexpr double kCell = 32, kPad = (kCell - kH) / 2;
+    w.row.Orientation(column ? wuxc::Orientation::Vertical : wuxc::Orientation::Horizontal);
+    w.row.Spacing(column ? kCell - kH : 15);
+    w.row.HorizontalAlignment(column ? wux::HorizontalAlignment::Center : wux::HorizontalAlignment::Stretch);
+    w.root.Padding(column ? wux::Thickness{5, kPad, 5, kPad} : wux::Thickness{5, 4, 5, 4});
+    Wh_Log(L"widget on %p laid out %s", w.taskbar, column ? L"in a column" : L"in a row");
+}
+
 void PaintWidget(Widget& w, bool force = false) {
+    LayoutWidget(w);
     const Palette& c = PaletteFor(w.root);
     if (w.icons.empty() || w.show != g_prefs.show) {
         w.icons.clear();  // their handlers first
