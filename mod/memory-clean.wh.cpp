@@ -68,6 +68,7 @@ the working sets of your own programs are trimmed.
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -122,6 +123,30 @@ namespace {
 
 std::atomic<bool> g_unloading;
 std::atomic<int> g_pending;  // queued taskbar work and worker threads still running
+// Set with g_unloading: what a thread waits on beside its own work, so the unload never
+// finds it asleep. Null only if Windows gave no event; the waits below then go by time.
+HANDLE g_unloadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+enum class Woke { kUnload, kSignal, kTimeout };
+
+// Waits up to `ms` for `handle` (null: only for the time to pass), and for the unload.
+Woke WaitOrUnload(HANDLE handle, DWORD ms) {
+    HANDLE handles[2];
+    DWORD count = 0;
+    if (g_unloadEvent) handles[count++] = g_unloadEvent;
+    DWORD first = count;  // where `handle` is
+    if (handle && handle != INVALID_HANDLE_VALUE) handles[count++] = handle;
+    DWORD got = WAIT_TIMEOUT;
+    if (!count) {
+        Sleep(std::min<DWORD>(ms, 100));
+    } else {
+        got = WaitForMultipleObjects(count, handles, FALSE, ms);
+        if (got == WAIT_FAILED) Sleep(std::min<DWORD>(ms, 100));  // never a busy loop
+    }
+    if (g_unloading) return Woke::kUnload;
+    if (got == WAIT_TIMEOUT || got == WAIT_FAILED) return Woke::kTimeout;
+    return got - WAIT_OBJECT_0 >= first ? Woke::kSignal : Woke::kUnload;
+}
 
 bool g_korean = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
 PCWSTR T(PCWSTR ko, PCWSTR en) {
@@ -150,8 +175,14 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     return out;
 }
 
+// The shell is asked for the folder above the data folder once (it does not move while
+// explorer runs); an answer that failed is not kept. From any thread.
 std::wstring DataDir() {
-    return KnownFolder(FOLDERID_LocalAppData) + L"\\" + kDataFolder;
+    static std::mutex lock;
+    static std::wstring local;
+    std::lock_guard guard(lock);
+    if (local.empty()) local = KnownFolder(FOLDERID_LocalAppData);
+    return local + L"\\" + kDataFolder;
 }
 
 // The folder this DLL was loaded from: the add-on's run copy, which also holds the helper.
@@ -374,6 +405,21 @@ const Palette& PaletteFor(const wux::FrameworkElement& onTaskbar) {
 
 wuxm::SolidColorBrush Brush(uint32_t argb) {
     return wuxm::SolidColorBrush(winrt::Windows::UI::Color{BYTE(argb >> 24), BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb)});
+}
+
+// One brush per colour for the taskbar icons, which are drawn again and again in the same
+// few colours. A brush from here is shared by every element painted with it and is never
+// changed. Taskbar thread; let go there too, before the unload (DropSharedBrushes).
+std::unordered_map<uint32_t, wuxm::SolidColorBrush> g_sharedBrushes;
+
+wuxm::SolidColorBrush SharedBrush(uint32_t argb) {
+    if (auto it = g_sharedBrushes.find(argb); it != g_sharedBrushes.end()) return it->second;
+    if (g_sharedBrushes.size() >= 64) g_sharedBrushes.clear();  // the icons use about a dozen
+    return g_sharedBrushes.emplace(argb, Brush(argb)).first->second;
+}
+
+void DropSharedBrushes() {
+    g_sharedBrushes.clear();
 }
 
 // A Thickness or CornerRadius boxed by XAML itself. box_value boxes these XAML structs in
@@ -996,6 +1042,21 @@ HelperResult RunHelper(const std::wstring& arg, const std::wstring& id) {
         g_helper = HelperState::kMissing;
         return result;
     }
+    // The helper puts its result into the data folder by a rename, so the folder is waited
+    // on, from before the task starts, instead of reading the file ten times a second. The
+    // file is still looked at every kHelperLookMs without a change, which is also when a
+    // task that ended without a result is noticed; a folder that cannot be waited on is
+    // read at the old pace.
+    constexpr DWORD kHelperLookMs = 500, kHelperPollMs = 100, kHelperSettleMs = 20;
+    constexpr uint64_t kHelperWaitMs = 60000, kHelperStateAfterMs = 2100;
+    struct Watch {
+        HANDLE change;
+        ~Watch() {
+            if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
+        }
+    } watch{FindFirstChangeNotificationW(
+        DataDir().c_str(), FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE)};
     VARIANT param{};
     param.vt = VT_BSTR;
     param.bstrVal = SysAllocString(arg.c_str());
@@ -1006,13 +1067,25 @@ HelperResult RunHelper(const std::wstring& arg, const std::wstring& id) {
         Wh_Log(L"helper task did not start: %08X", hr);
         return result;
     }
-    for (int i = 0; i < 600 && !g_unloading; i++) {  // a minute
-        Sleep(100);
+    for (uint64_t start = GetTickCount64(); GetTickCount64() - start < kHelperWaitMs;) {  // a minute
+        bool watching = watch.change != INVALID_HANDLE_VALUE;
+        Woke woke = WaitOrUnload(watch.change, watching ? kHelperLookMs : kHelperPollMs);
+        if (woke == Woke::kUnload) break;
+        if (woke == Woke::kSignal) {
+            if (!FindNextChangeNotification(watch.change)) {
+                FindCloseChangeNotification(watch.change);
+                watch.change = INVALID_HANDLE_VALUE;
+            }
+            // The helper's new file is in the folder a moment before it is renamed over the
+            // old result: the old one is not opened in that moment, which would hold the
+            // rename up.
+            if (WaitOrUnload(nullptr, kHelperSettleMs) == Woke::kUnload) break;
+        }
         if (ReadHelperResult(id, result)) return result;
         // Ended without a result (refused its arguments, or no rights): stop waiting.
         TASK_STATE state{};
-        if (i > 20 && SUCCEEDED(task->get_State(&state)) && state != TASK_STATE_RUNNING &&
-            state != TASK_STATE_QUEUED) {
+        if (GetTickCount64() - start >= kHelperStateAfterMs && SUCCEEDED(task->get_State(&state)) &&
+            state != TASK_STATE_RUNNING && state != TASK_STATE_QUEUED) {
             LONG code = 0;
             task->get_LastTaskResult(&code);
             Wh_Log(L"helper ended without a result: %d", code);
@@ -1291,7 +1364,13 @@ winrt::Windows::UI::Text::FontWeight Weight(int weight) {
 struct InkBox {
     double left, top, right, bottom, baseline;
 };
+// The icons show few texts (a number, in one of two sizes), so each is measured once and
+// kept by text and size; a measuring that failed is not kept. Taskbar thread.
+constexpr size_t kInkKept = 256;
 std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
+    static std::map<std::pair<std::wstring, double>, InkBox> kept;
+    std::pair<std::wstring, double> key{s, size};
+    if (auto it = kept.find(key); it != kept.end()) return it->second;
     winrt::com_ptr<IDWriteFactory> factory;
     winrt::com_ptr<IDWriteTextFormat> format;
     winrt::com_ptr<IDWriteTextLayout> layout;
@@ -1306,7 +1385,10 @@ std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
         FAILED(factory->CreateTextLayout(s.c_str(), UINT32(s.size()), format.get(), 0, 0, layout.put())) ||
         FAILED(layout->GetOverhangMetrics(&o)) || FAILED(layout->GetLineMetrics(&line, 1, &lines)) || !lines)
         return std::nullopt;
-    return InkBox{-o.left, -o.top - line.baseline, o.right, o.bottom - line.baseline, line.baseline};
+    InkBox box{-o.left, -o.top - line.baseline, o.right, o.bottom - line.baseline, line.baseline};
+    if (kept.size() >= kInkKept) kept.clear();
+    kept.emplace(std::move(key), box);
+    return box;
 }
 
 // Event revokers: an element's handlers are revoked when these go, so a handler in this
@@ -1398,7 +1480,7 @@ struct MeterIcon {
     void Paint(int percent, IconStyle style, const Palette& c) {
         auto& b = OutlineOf(meter).body;
         uint32_t color = MeterColor(c, percent);
-        auto brush = Brush(color);
+        auto brush = SharedBrush(color);
         body.Stroke(brush);
         for (auto& p : pins) p.Fill(brush);
         if (style == IconStyle::kLine) {
@@ -1406,14 +1488,14 @@ struct MeterIcon {
         } else {
             fill.Visibility(wux::Visibility::Visible);
             bool solid = style == IconStyle::kSolid;
-            fill.Fill(Brush(solid ? color : WithAlpha(color, 0x47)));
+            fill.Fill(SharedBrush(solid ? color : WithAlpha(color, 0x47)));
             wuxm::RectangleGeometry clip;
             clip.Rect({0, 0, float(solid ? b.w : b.w * std::clamp(percent, 0, 100) / 100.0), float(b.h)});
             fill.Clip(clip);
         }
         text.Text(std::to_wstring(percent));
         text.FontSize(NumberSize(percent));
-        text.Foreground(Brush(style == IconStyle::kSolid ? c.win : color));
+        text.Foreground(SharedBrush(style == IconStyle::kSolid ? c.win : color));
         PlaceText(text, meter, scale);
     }
 };
@@ -1427,6 +1509,8 @@ struct Widget {
     std::vector<int> shown;  // the numbers drawn, one per icon
     IconStyle style{};
     const Palette* palette = nullptr;
+    double grid = 0;   // the pixel grid the numbers were placed on
+    std::wstring tip;  // the tooltip and name as last set
     bool hover = false;
     bool column = false;  // the icons stand one above the other, as in a tray that is a column
     Handlers handlers;  // root's
@@ -1448,21 +1532,23 @@ std::wstring TipOf(Meter m) {
                   Gb(g_mem.total).c_str());
 }
 
-// Whether the tray holding `element` stacks its parts in a column, as the taskbar's does at a
-// screen's side (a StackPanel turned to vertical).
-bool InColumnTray(const wux::FrameworkElement& element) {
-    auto stack = Parent(element).try_as<wuxc::StackPanel>();
+// Whether `tray` stacks its parts in a column, as the taskbar's does at a screen's side (a
+// StackPanel turned to vertical).
+bool IsColumnTray(const wux::FrameworkElement& tray) {
+    auto stack = tray.try_as<wuxc::StackPanel>();
     return stack && stack.Orientation() == wuxc::Orientation::Vertical;
 }
 
 // Lays the icons side by side in a tray that runs along the taskbar, one over the other in a
 // tray that is a column. In the column each icon gets a 32 tall cell, centred, as the
 // other add-ons' widgets are 32 tall, so the icons keep their rhythm. Checked on every
-// paint, so a taskbar turned to or from a side re-lays the widget at once.
-void LayoutWidget(Widget& w) {
-    if (!Parent(w.root)) return;
-    bool column = InColumnTray(w.root);
-    if (column == w.column) return;
+// tick and every paint, so a taskbar turned to or from a side re-lays the widget at once.
+// False when the widget is in no tray.
+bool LayoutWidget(Widget& w) {
+    auto tray = Parent(w.root);
+    if (!tray) return false;
+    bool column = IsColumnTray(tray);
+    if (column == w.column) return true;
     w.column = column;
     constexpr double kCell = 32, kPad = (kCell - kH) / 2;
     w.row.Orientation(column ? wuxc::Orientation::Vertical : wuxc::Orientation::Horizontal);
@@ -1470,10 +1556,33 @@ void LayoutWidget(Widget& w) {
     w.row.HorizontalAlignment(column ? wux::HorizontalAlignment::Center : wux::HorizontalAlignment::Stretch);
     w.root.Padding(column ? wux::Thickness{5, kPad, 5, kPad} : wux::Thickness{5, 4, 5, 4});
     Wh_Log(L"widget on %p laid out %s", w.taskbar, column ? L"in a column" : L"in a row");
+    return true;
 }
 
+// The pixel grid the widget is on: PlaceInk puts the numbers on whole pixels of it.
+double GridOf(const Widget& w) {
+    auto root = w.root.XamlRoot();
+    return root ? root.RasterizationScale() : 0;
+}
+
+uint32_t HoverFill(const Widget& w) {
+    return w.hover ? 0x2E7F7F7F : 0;
+}
+
+// The tooltip and the name read out, set only when their text changed.
+void ShowTip(Widget& w) {
+    std::wstring tip;
+    for (auto& icon : w.icons) tip += (tip.empty() ? L"" : L"\n") + TipOf(icon.meter);
+    if (tip == w.tip) return;
+    wuxc::ToolTipService::SetToolTip(w.root, box_value(tip));
+    wux::Automation::AutomationProperties::SetName(w.root, tip);
+    w.tip = std::move(tip);
+}
+
+// Draws what changed: an icon whose number is no longer the one drawn, or every icon when
+// the style, the palette or the pixel grid changed or `force` says so. A tick that changes
+// nothing ends at the first check, before anything is laid out or made.
 void PaintWidget(Widget& w, bool force = false) {
-    LayoutWidget(w);
     const Palette& c = PaletteFor(w.root);
     if (w.icons.empty() || w.show != g_prefs.show) {
         w.icons.clear();  // their handlers first
@@ -1483,22 +1592,42 @@ void PaintWidget(Widget& w, bool force = false) {
             w.row.Children().Append(w.icons.back().canvas);
         }
         w.show = g_prefs.show;
+        w.shown.assign(w.icons.size(), -1);
         force = true;
     }
-    std::vector<int> numbers;
-    for (auto& icon : w.icons) numbers.push_back(PercentOf(icon.meter));
-    if (!force && w.shown == numbers && w.style == g_prefs.icon && w.palette == &c) return;
-    w.shown = numbers;
+    bool all = force || w.style != g_prefs.icon || w.palette != &c;
+    bool any = all;
+    for (size_t i = 0; !any && i < w.icons.size(); i++) any = w.shown[i] != PercentOf(w.icons[i].meter);
+    if (!any) return;
+    LayoutWidget(w);
+    // On another pixel grid every number is placed again, as when all were drawn each time.
+    double grid = GridOf(w);
+    if (grid != w.grid) all = true;
+    w.grid = grid;
     w.style = g_prefs.icon;
     w.palette = &c;
-    std::wstring tip;
-    for (auto& icon : w.icons) {
-        icon.Paint(PercentOf(icon.meter), g_prefs.icon, c);
-        tip += (tip.empty() ? L"" : L"\n") + TipOf(icon.meter);
+    for (size_t i = 0; i < w.icons.size(); i++) {
+        int percent = PercentOf(w.icons[i].meter);
+        if (!all && w.shown[i] == percent) continue;
+        w.icons[i].Paint(percent, g_prefs.icon, c);
+        w.shown[i] = percent;
     }
-    w.root.Background(Brush(w.hover ? 0x2E7F7F7F : 0));
-    wuxc::ToolTipService::SetToolTip(w.root, box_value(tip));
-    wux::Automation::AutomationProperties::SetName(w.root, tip);
+    if (all) w.root.Background(SharedBrush(HoverFill(w)));
+    ShowTip(w);
+}
+
+// The mouse came over the widget or left it. Only the fill behind the icons changes, and
+// the tooltip with the figures as they are now; the icons are drawn again only as far as
+// they are no longer what was drawn.
+void HoverWidget(Widget& w, bool hover) {
+    w.hover = hover;
+    if (w.icons.empty() || w.show != g_prefs.show || w.grid != GridOf(w)) {
+        PaintWidget(w, true);
+        return;
+    }
+    w.root.Background(SharedBrush(HoverFill(w)));
+    PaintWidget(w);
+    ShowTip(w);
 }
 
 // A right click switches memory and the processor, as the setting does; with both shown
@@ -1528,14 +1657,8 @@ std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
     w->root.Children().Append(w->row);
     Widget* raw = w.get();
     auto& h = w->handlers;
-    Hold(h, w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) {
-        raw->hover = true;
-        PaintWidget(*raw, true);
-    }));
-    Hold(h, w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) {
-        raw->hover = false;
-        PaintWidget(*raw, true);
-    }));
+    Hold(h, w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, true); }));
+    Hold(h, w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, false); }));
     Hold(h, w->root.Tapped(winrt::auto_revoke, [raw](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
         args.Handled(true);
         TogglePanel(*raw);
@@ -1611,10 +1734,22 @@ UINT FiguresChangedMsg() {
 HWND g_figuresOn = nullptr;     // the window that carries them
 ULONG_PTR g_figures = 0;        // as it carries them
 
+// The primary taskbar's window. It is looked for among the windows only once the one found
+// before is gone, or is no longer a window of that class (its handle given to another).
+// Taskbar thread.
+HWND PrimaryTray() {
+    static HWND known = nullptr;
+    static ATOM cls = 0;
+    if (known && IsWindow(known) && GetClassWord(known, GCW_ATOM) == cls) return known;
+    known = FindWindowW(L"Shell_TrayWnd", nullptr);
+    cls = known ? GetClassWord(known, GCW_ATOM) : 0;
+    return known;
+}
+
 // Bits 0-7 memory use, 8-15 CPU use, 16-17 the icon style, 24 set while this runs.
 // `gone`: taken off, as the add-on stops. Taskbar thread.
 void PublishFigures(bool gone = false) {
-    HWND primary = gone ? nullptr : FindWindowW(L"Shell_TrayWnd", nullptr);
+    HWND primary = gone ? nullptr : PrimaryTray();
     ULONG_PTR value = primary ? ULONG_PTR(1) << 24 | ULONG_PTR(int(g_prefs.icon)) << 16 |
                                     ULONG_PTR(std::clamp(g_cpu, 0, 100)) << 8 |
                                     ULONG_PTR(std::clamp(g_percent, 0, 100))
@@ -2202,6 +2337,16 @@ Tile MakeTile(double size, double radius, const std::wstring& name) {
 
 enum class Page { kClean, kPrograms, kSettings, kPick };
 
+// Everything a row's drawing goes by (PaintRow): a row is drawn again only when this is no
+// longer what was drawn.
+struct RowLook {
+    std::wstring name, cpuText, memText;
+    size_t count = 0;  // how many processes the row stands for
+    bool sortCpu = false, hot = false, confirm = false, hover = false, locked = false, busy = false, hung = false,
+         admin = false;
+    bool operator==(const RowLook&) const = default;
+};
+
 struct Row {
     std::wstring key;  // lower-case file name
     std::wstring name, path;
@@ -2210,6 +2355,9 @@ struct Row {
     double cpu = -1;
     bool locked = false, admin = false, hung = false, iconAsked = false;
     bool hover = false, confirm = false, busy = false;
+    std::optional<RowLook> painted;  // as PaintRow drew it last
+    double barFraction = -1;         // as SetRowBar set the bar last; -1: not yet
+    uint32_t barColor = 0;
     wuxc::Border root{nullptr};  // holds the line, or the question once "end" is pressed
     wuxc::Grid line{nullptr};
     wuxc::Border ask{nullptr};
@@ -2254,6 +2402,7 @@ std::wstring g_toastText;
 void ShowPage(Page page);
 void RefreshClean();
 void RefreshPrograms();
+void DropIconJobs();
 
 std::wstring BaseName(const std::wstring& file) {
     std::wstring s = file;
@@ -2445,6 +2594,21 @@ constexpr double kColCpu = 44, kColMem = 58, kRowBar = 150;
 void PaintRow(Row& r) {
     const Palette& c = *g_panel->c;
     bool sortCpu = g_prefs.sortCpu;
+    bool hot = r.cpu >= 30;
+    // The list is gone through every tick, and most rows read the same as the tick before.
+    RowLook look{r.name,
+                 r.cpu < 0 ? L"—" : r.cpu < 10 ? Format(L"%.1f %%", r.cpu) : Format(L"%.0f %%", r.cpu),
+                 Bytes(r.mem),
+                 r.targets.size(),
+                 sortCpu,
+                 hot,
+                 r.confirm,
+                 r.hover,
+                 r.locked,
+                 r.busy,
+                 r.hung,
+                 r.admin};
+    if (r.painted && *r.painted == look) return;
     r.root.Child(r.confirm ? (wux::UIElement)r.ask : (wux::UIElement)r.line);
     r.line.Background(Brush(r.hover && !r.locked ? Ink(c, 8) : 0));
     r.line.Opacity(r.locked ? 0.55 : r.busy ? 0.6 : 1.0);
@@ -2470,17 +2634,17 @@ void PaintRow(Row& r) {
     if (r.targets.size() > 1) badge(Format(T(L"%d개", L"%d"), int(r.targets.size())), false);
     if (r.hung) badge(T(L"응답 없음", L"Not responding"), true);
     if (r.admin) r.badges.Children().Append(Glyph(kGlyphShield, 11, c.faint));
-    bool hot = r.cpu >= 30;
-    r.cpuText.Text(r.cpu < 0 ? L"—" : r.cpu < 10 ? Format(L"%.1f %%", r.cpu) : Format(L"%.0f %%", r.cpu));
+    r.cpuText.Text(look.cpuText);
     r.cpuText.Foreground(Brush(hot ? c.warn : sortCpu ? c.fg : c.muted));
     r.cpuText.FontWeight(Weight(hot ? 600 : sortCpu ? 500 : 400));
-    r.memText.Text(Bytes(r.mem));
+    r.memText.Text(look.memText);
     r.memText.Foreground(Brush(sortCpu ? c.muted : c.fg));
     r.memText.FontWeight(Weight(sortCpu ? 400 : 500));
     r.askText.Text(r.targets.size() > 1
                        ? Format(T(L"%s %d개를 끝낼까요?", L"End %s (%d)?"), r.name.c_str(), int(r.targets.size()))
                        : Format(T(L"%s를 끝낼까요?", L"End %s?"), r.name.c_str()));
     r.yesText.Text(r.targets.size() > 1 ? T(L"모두 끝내기", L"End all") : T(L"끝내기", L"End"));
+    r.painted = std::move(look);
 }
 
 // A row's handlers outlive the row (they stay held until the window closes, while rows of
@@ -2598,7 +2762,11 @@ std::unique_ptr<Row> BuildRow(const std::wstring& key, const std::wstring& name)
 
 void SetRowBar(Row& r, double fraction) {
     const Palette& c = *g_panel->c;
-    r.bar.Set(fraction, g_prefs.sortCpu && r.cpu >= 30 ? c.warn : c.accent);
+    uint32_t color = g_prefs.sortCpu && r.cpu >= 30 ? c.warn : c.accent;
+    if (r.barFraction == fraction && r.barColor == color) return;  // as it is set already
+    r.bar.Set(fraction, color);
+    r.barFraction = fraction;
+    r.barColor = color;
 }
 
 // A w8 search field, height 28: `changed` gets the lower-cased text as it is typed.
@@ -2686,6 +2854,7 @@ wux::UIElement BuildPrograms() {
 
     p.rows.clear();
     p.order.clear();
+    DropIconJobs();  // the new rows ask for theirs again
     return page;
 }
 
@@ -2766,16 +2935,34 @@ void ShowIcon(Tile& t, const wuxm::ImageSource& source) {
     t.letter.Visibility(wux::Visibility::Collapsed);
 }
 
-void LoadIcon(Row& r) {
-    if (r.iconAsked || r.path.empty()) return;
-    r.iconAsked = true;
-    std::wstring key = r.key, path = r.path;
-    Worker([key, path] {
+// The listed programs' icons and descriptions are read by one worker thread, one after
+// the other in the order asked for (the list's, from the top), not by a thread for each
+// row. The worker starts with the first request and ends once nothing waits; the unload
+// waits for it as for any worker.
+struct IconJob {
+    std::wstring key, path;
+};
+std::mutex g_iconLock;
+std::deque<IconJob> g_iconJobs;  // under g_iconLock
+bool g_iconWorker = false;       // a worker is reading them; under g_iconLock
+
+void IconWorker() {
+    for (;;) {
+        IconJob job;
+        {
+            std::lock_guard lock(g_iconLock);
+            if (g_iconJobs.empty() || g_unloading) {
+                g_iconWorker = false;
+                return;
+            }
+            job = std::move(g_iconJobs.front());
+            g_iconJobs.pop_front();
+        }
         constexpr int kSize = 32;
         Pixels pixels;
-        bool icon = IconPixels(path, kSize, &pixels);
-        std::wstring name = Description(path);
-        Post([key, pixels = std::move(pixels), icon, name] {
+        bool icon = IconPixels(job.path, kSize, &pixels);
+        std::wstring name = Description(job.path);
+        Post([key = std::move(job.key), pixels = std::move(pixels), icon, name] {
             if (!g_panel) return;
             if (!name.empty()) g_panel->known[key].second = name;
             auto it = g_panel->rows.find(key);
@@ -2789,7 +2976,36 @@ void LoadIcon(Row& r) {
                 }
             PaintRow(r);
         });
-    });
+    }
+}
+
+// The window closed, or its list is built anew: what still waits is not read. The worker
+// finishes the one it is at and ends.
+void DropIconJobs() {
+    std::lock_guard lock(g_iconLock);
+    g_iconJobs.clear();
+}
+
+void LoadIcon(Row& r) {
+    if (r.iconAsked || r.path.empty()) return;
+    r.iconAsked = true;
+    bool start = false;
+    {
+        std::lock_guard lock(g_iconLock);
+        g_iconJobs.push_back({r.key, r.path});
+        start = !std::exchange(g_iconWorker, true);
+    }
+    if (!start) return;
+    try {
+        Worker(IconWorker);
+    } catch (...) {
+        // No thread to be had: the next request tries again, and takes these along. Worker
+        // had counted the thread it could not start.
+        g_pending--;
+        std::lock_guard lock(g_iconLock);
+        g_iconWorker = false;
+        Wh_Log(L"icon worker not started");
+    }
 }
 
 void RefreshPrograms() {
@@ -2842,41 +3058,67 @@ void RefreshPrograms() {
     p.lastCpu = std::move(nowCpu);
     p.lastCpuAt = now;
 
-    std::vector<std::wstring> order;
+    // The programs the filter lets through, with what they are sorted by, in the groups'
+    // order (by key). No row is made yet: only the ones the list has room for get one.
+    struct Item {
+        const std::wstring* key;
+        Group* group;
+        std::wstring name;
+        uint64_t mem;
+        double cpu;
+        size_t index;  // its place in the groups' order, which equal ones keep
+    };
+    std::vector<Item> items;
+    items.reserve(groups.size());
     for (auto& [key, g] : groups) {
-        auto& known = p.known[key];
-        if (known.first.empty()) known.first = ProcessPath(g.targets[0].pid);
-        std::wstring name = known.second.empty() ? BaseName(g.file) : known.second;
+        auto known = p.known.find(key);
+        std::wstring name = known == p.known.end() || known->second.second.empty() ? BaseName(g.file)
+                                                                                    : known->second.second;
         if (!p.filter.empty() && Lower(name).find(p.filter) == std::wstring::npos && key.find(p.filter) == std::wstring::npos)
             continue;
-        auto& row = p.rows[key];
-        if (!row) row = BuildRow(key, name);
-        row->name = name;
-        row->path = known.first;
-        row->targets = g.targets;
-        row->mem = g.mem;
-        row->cpu = elapsed > 0 && g.cpuKnown ? g.cpu : -1;
-        row->locked = Protected(key);
-        row->admin = g.admin && !row->locked;
-        row->hung = g.hung;
-        order.push_back(key);
+        items.push_back({&key, &g, std::move(name), g.mem, elapsed > 0 && g.cpuKnown ? g.cpu : -1, items.size()});
     }
-    // Rows of programs that ended go.
-    for (auto it = p.rows.begin(); it != p.rows.end();)
-        it = std::ranges::find(order, it->first) == order.end() ? p.rows.erase(it) : std::next(it);
+    // Rows of programs that ended, or that the filter no longer lets through, go. A row
+    // that only fell off the end of the list stays as it is, for when it comes back.
+    for (auto it = p.rows.begin(); it != p.rows.end();) {
+        auto at = std::lower_bound(items.begin(), items.end(), it->first,
+                                   [](const Item& item, const std::wstring& key) { return *item.key < key; });
+        it = at == items.end() || *at->key != it->first ? p.rows.erase(it) : std::next(it);
+    }
+    // The list's part of them, in the order a stable sort of all would give.
     bool cpu = g_prefs.sortCpu;
-    std::ranges::stable_sort(order, [&](auto& a, auto& b) {
-        auto &ra = *p.rows[a], &rb = *p.rows[b];
-        return cpu ? (ra.cpu != rb.cpu ? ra.cpu > rb.cpu : ra.mem > rb.mem) : ra.mem > rb.mem;
+    constexpr size_t kListed = 60;
+    size_t listed = std::min(items.size(), kListed);
+    std::partial_sort(items.begin(), items.begin() + listed, items.end(), [cpu](const Item& a, const Item& b) {
+        if (cpu && a.cpu != b.cpu) return a.cpu > b.cpu;
+        if (a.mem != b.mem) return a.mem > b.mem;
+        return a.index < b.index;
     });
-    if (order.size() > 60) order.resize(60);
+    items.resize(listed);
     double top = 0;
-    for (auto& key : order) top = std::max(top, cpu ? p.rows[key]->cpu : double(p.rows[key]->mem));
-    for (auto& key : order) {
-        Row& r = *p.rows[key];
+    for (auto& item : items) top = std::max(top, cpu ? item.cpu : double(item.mem));
+    std::vector<std::wstring> order;
+    order.reserve(items.size());
+    for (auto& item : items) {
+        const std::wstring& key = *item.key;
+        Group& g = *item.group;
+        auto& known = p.known[key];
+        if (known.first.empty()) known.first = ProcessPath(g.targets[0].pid);
+        auto& row = p.rows[key];
+        if (!row) row = BuildRow(key, item.name);
+        Row& r = *row;
+        r.name = std::move(item.name);
+        r.path = known.first;
+        r.targets = std::move(g.targets);
+        r.mem = item.mem;
+        r.cpu = item.cpu;
+        r.locked = Protected(key);
+        r.admin = g.admin && !r.locked;
+        r.hung = g.hung;
         PaintRow(r);
         SetRowBar(r, top > 0 ? (cpu ? std::max(0.0, r.cpu) : double(r.mem)) / top : 0);
         LoadIcon(r);
+        order.push_back(key);
     }
     if (order != p.order) {
         p.list.Children().Clear();
@@ -3247,6 +3489,7 @@ void ClosePanel() {
     g_panelClosedAt = GetTickCount64();
     HoldTaskbar(nullptr);
     ReleaseHandlers();
+    DropIconJobs();
     try {
         if (panel->flyout) panel->flyout.Hide();
     } catch (...) {
@@ -3423,6 +3666,7 @@ void TogglePanel(Widget& w) {
             g_panelClosedAt = GetTickCount64();
             HoldTaskbar(nullptr);
             ReleaseHandlers();
+            DropIconJobs();
         }
     }));
     ShowPage(Page::kClean);
@@ -3488,11 +3732,13 @@ void Tick() {
     g_percent = int(g_mem.percent + 0.5);
     g_cpu = std::clamp(int(ReadCpu() + 0.5), 0, 100);
     if (g_tick % 5 == 1) PlaceWidgets();
-    for (auto& w : g_widgets) {
-        if (!Parent(w->root)) {
-            PlaceWidgets();
-            break;
-        }
+    // One look at each widget's tray tells both that it is still in one and how it lies.
+    // The layout is seen to here, as PaintWidget ends early when no number changed.
+    bool placed = true;
+    for (auto& w : g_widgets) placed = LayoutWidget(*w) && placed;
+    if (!placed) {
+        PlaceWidgets();
+        for (auto& w : g_widgets) LayoutWidget(*w);
     }
     for (auto& w : g_widgets) PaintWidget(*w);
     PublishFigures();
@@ -3514,15 +3760,119 @@ void Tick() {
     }
 }
 
+// ---- watching prefs.json --------------------------------------------------------
+// prefs.json is looked at when the data folder tells of a change in it, not each second: a
+// thread of its own waits on the folder and posts CheckPrefsChanged to the taskbar thread,
+// which goes by the file's time as before. g_prefsTimer stays as a slow second look, for a
+// change the watch did not tell of, and goes each second again while a read is owed or
+// nothing watches.
+
+HANDLE g_watchThread;             // set and read on the taskbar thread, ended by the unload
+std::atomic<bool> g_prefsPosted;  // a CheckPrefsChanged is on its way to the taskbar thread
+
+// A write comes as several changes (a temporary file, then its rename): the file is read
+// once the folder has been quiet this long, or has not been for kWatchBusyMs. Without the
+// folder there is nothing to wait on, so it is looked for again every kWatchRetryMs, which
+// finds a new one as soon as the look each second did.
+constexpr DWORD kWatchSettleMs = 250, kWatchBusyMs = 2000, kWatchRetryMs = 1000;
+constexpr std::chrono::seconds kPrefsFallback{60}, kPrefsEachSecond{1};
+std::chrono::seconds g_prefsEvery{0};  // g_prefsTimer's interval as set
+
+// LoadPrefs leaves the stamp at 0 when another writer held the file: that read is owed and
+// is tried each second, as it was when every look came a second apart.
+void PacePrefsTimer() {
+    if (!g_prefsTimer) return;
+    bool owed = !g_prefsStamp && PrefsStamp();
+    auto every = owed || !g_watchThread ? kPrefsEachSecond : kPrefsFallback;
+    if (every == g_prefsEvery) return;
+    g_prefsEvery = every;
+    g_prefsTimer.Stop();
+    g_prefsTimer.Interval(every);
+    g_prefsTimer.Start();
+}
+
 // prefs.json changed under us: read it again and redraw. The picker keeps its place.
 void CheckPrefsChanged() {
     if (g_unloading) return;
     uint64_t stamp = PrefsStamp();
-    if (!stamp || stamp == g_prefsStamp) return;
-    LoadPrefs();
-    for (auto& w : g_widgets) PaintWidget(*w, true);
-    PublishFigures();
-    if (g_panel && g_panel->page != Page::kPick) ShowPage(g_panel->page);
+    if (stamp && stamp != g_prefsStamp) {
+        LoadPrefs();
+        for (auto& w : g_widgets) PaintWidget(*w, true);
+        PublishFigures();
+        if (g_panel && g_panel->page != Page::kPick) ShowPage(g_panel->page);
+    }
+    PacePrefsTimer();
+}
+
+void PostPrefsCheck() {
+    if (g_prefsPosted.exchange(true)) return;
+    bool posted = Post([] {
+        g_prefsPosted = false;
+        CheckPrefsChanged();
+    });
+    if (!posted) g_prefsPosted = false;
+}
+
+DWORD WINAPI WatchMain(void*) {
+    const std::wstring dir = DataDir();
+    HANDLE change = INVALID_HANDLE_VALUE;
+    while (!g_unloading) {
+        if (change == INVALID_HANDLE_VALUE) {
+            change = FindFirstChangeNotificationW(
+                dir.c_str(), FALSE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+            // What was written before the watch began.
+            if (change != INVALID_HANDLE_VALUE) PostPrefsCheck();
+        }
+        bool watching = change != INVALID_HANDLE_VALUE;
+        Woke woke = WaitOrUnload(change, watching ? INFINITE : kWatchRetryMs);
+        if (woke == Woke::kUnload) break;
+        if (woke == Woke::kTimeout) {
+            if (!watching) continue;  // no folder yet
+            // The wait itself failed: the watch is set up again, after a while.
+            FindCloseChangeNotification(change);
+            change = INVALID_HANDLE_VALUE;
+            if (WaitOrUnload(nullptr, kWatchRetryMs) == Woke::kUnload) break;
+            continue;
+        }
+        // The watch is set again before the file is read, so a change made while it is read
+        // tells of itself.
+        bool stop = false;
+        for (uint64_t since = GetTickCount64();;) {
+            if (!FindNextChangeNotification(change)) {
+                FindCloseChangeNotification(change);  // the folder went: look for it again
+                change = INVALID_HANDLE_VALUE;
+                break;
+            }
+            if (GetTickCount64() - since >= kWatchBusyMs) break;
+            if (WaitOrUnload(nullptr, kWatchSettleMs) == Woke::kUnload) {
+                stop = true;
+                break;
+            }
+            if (WaitForSingleObject(change, 0) != WAIT_OBJECT_0) break;  // quiet since
+        }
+        if (stop) break;
+        PostPrefsCheck();
+    }
+    if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
+    return 0;
+}
+
+// On the taskbar thread, once it can be posted to. Without the unload's event the thread
+// could not be told to end, so nothing watches then and the file is looked at each second.
+void StartWatch() {
+    if (g_watchThread || !g_unloadEvent) return;
+    g_watchThread = CreateThread(nullptr, 0, WatchMain, nullptr, 0, nullptr);
+    if (!g_watchThread) Wh_Log(L"prefs.json not watched: %u", GetLastError());
+}
+
+// Before the mod's code goes, after g_unloadEvent is set: the thread only ever waits, so it
+// ends at once.
+void StopWatch() {
+    if (!g_watchThread) return;
+    if (WaitForSingleObject(g_watchThread, 5000) == WAIT_TIMEOUT) Wh_Log(L"prefs watch still busy");
+    CloseHandle(g_watchThread);
+    g_watchThread = nullptr;
 }
 
 // What the icons show or how they look changed (the settings, a right click): the
@@ -3553,9 +3903,9 @@ void Start() {
     Hold(g_timerHandlers, g_timer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { Tick(); }));
     g_timer.Start();
     g_prefsTimer = g_queue.CreateTimer();
-    g_prefsTimer.Interval(std::chrono::seconds(1));
     Hold(g_timerHandlers, g_prefsTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { CheckPrefsChanged(); }));
-    g_prefsTimer.Start();
+    StartWatch();
+    PacePrefsTimer();  // sets the interval and starts it
 }
 
 // Everything this DLL handed to XAML or the dispatcher is revoked or dropped here, on the
@@ -3571,6 +3921,7 @@ void Stop() {
     PublishFigures(true);
     for (auto& w : g_widgets) RemoveWidget(*w);
     g_widgets.clear();
+    DropSharedBrushes();
     g_queue = nullptr;
 }
 
@@ -3595,6 +3946,8 @@ void Wh_ModAfterInit() {
 void Wh_ModBeforeUninit() {
     Wh_Log(L">");
     g_unloading = true;
+    if (g_unloadEvent) SetEvent(g_unloadEvent);  // wakes every thread that waits with WaitOrUnload
+    StopWatch();  // before Stop lets the queue it posts to go
     RunOn(PrimaryTaskbar(), Stop);
     if (g_subclassed) {
         WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
@@ -3609,6 +3962,10 @@ void Wh_ModUninit() {
     // answers a sent message only once it is back in its message loop, past that.
     if (HWND taskbar = PrimaryTaskbar())
         SendMessageTimeoutW(taskbar, WM_NULL, 0, 0, SMTO_BLOCK | SMTO_ABORTIFHUNG, 1000, nullptr);
+    if (g_pending <= 0 && g_unloadEvent) {
+        CloseHandle(g_unloadEvent);
+        g_unloadEvent = nullptr;
+    }
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {

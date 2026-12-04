@@ -1192,12 +1192,26 @@ int RunUninstall() {
     return taskOk && filesOk ? kExitOk : kExitFailed;
 }
 
+// Runs `work` with COM set up. Only the Task Scheduler needs it, and only installing and
+// uninstalling reach that: a clean or an ask, which is every other start of the helper,
+// goes without loading COM.
+int WithCom(int (*work)()) {
+    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+    if (SUCCEEDED(com)) {
+        CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                             RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, 0, nullptr);
+    }
+    int code = work();
+    if (SUCCEEDED(com)) CoUninitialize();
+    return code;
+}
+
 // The task always runs "--run $(Arg0)", so whatever a caller of the task passes lands
 // after "--run" and can only be a clean request, never "--install", "--uninstall" or
 // "--ask". "--ask" runs elevated only when started through a UAC prompt the user accepts.
 int Dispatch(int argc, PWSTR* argv) {
-    if (argc == 2 && wcscmp(argv[1], L"--install") == 0) return RunInstall();
-    if (argc == 2 && wcscmp(argv[1], L"--uninstall") == 0) return RunUninstall();
+    if (argc == 2 && wcscmp(argv[1], L"--install") == 0) return WithCom(RunInstall);
+    if (argc == 2 && wcscmp(argv[1], L"--uninstall") == 0) return WithCom(RunUninstall);
     if (argc == 6 && wcscmp(argv[1], L"--ask") == 0)
         return RunRequest({argv[2], argv[3], argv[4], argv[5]}, L"kill");
     if (argc < 2 || wcscmp(argv[1], L"--run") != 0) return kExitBadArgs;
@@ -1224,13 +1238,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     PWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return kExitBadArgs;
 
-    HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
-    if (SUCCEEDED(com)) {
-        CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
-                             RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, 0, nullptr);
-    }
     int code = Dispatch(argc, argv);
-    if (SUCCEEDED(com)) CoUninitialize();
     LocalFree(argv);
     return code;
 }
