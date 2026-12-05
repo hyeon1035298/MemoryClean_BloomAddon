@@ -38,7 +38,7 @@ PillTaskbar와 자동 숨김 작업표시줄을 쓰면, 작업표시줄이 들�
 
 ## 설정
 
-Bloom의 애드온 설정 화면에는 테마(`pill.theme`: Windows 작업표시줄 테마·다크·라이트), 유리 효과(`pill.glass`), 새로 고침 간격(`widget.refreshSeconds`, 1~10초)이 있습니다. 테마와 유리 효과는 Bloom이 자기 값으로 맞춥니다. 나머지(영역, 자동 정리, 제외, 아이콘 모양)는 애드온 창에서 바꾸며 `%LOCALAPPDATA%\Bloom\addons\memory-clean\prefs.json`에 저장됩니다.
+Bloom의 애드온 설정 화면에는 테마(`pill.theme`: Windows 작업표시줄 테마·다크·라이트), 유리 효과(`pill.glass`), 스타일(`pill.uiStyle`: 기본·이슬), 새로 고침 간격(`widget.refreshSeconds`, 1~10초)이 있습니다. 테마와 유리 효과, 스타일은 Bloom이 자기 값으로 맞춥니다. 나머지(영역, 자동 정리, 제외, 아이콘 모양)는 애드온 창에서 바꾸며 `%LOCALAPPDATA%\Bloom\addons\memory-clean\prefs.json`에 저장됩니다.
 
 ## 빌드
 

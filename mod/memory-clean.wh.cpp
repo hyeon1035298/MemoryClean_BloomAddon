@@ -47,6 +47,12 @@ the working sets of your own programs are trimmed.
   - glass: true
     $name: 유리 효과
     $description: 끄면 창이 블러 없이 테마 색으로 칠해집니다
+  - uiStyle: default
+    $name: 스타일
+    $description: 창의 모양. Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다
+    $options:
+    - default: 기본
+    - dew: 이슬
   $name: 모양
 */
 // ==/WindhawkModSettings==
@@ -364,10 +370,12 @@ void SavePrefs() {
 
 // Bloom's design tokens: zinc greys, one ink whose alpha makes every overlay, and the
 // accent picked in Bloom (ReadAccent), rose (dark #FF7A9E, light #E04E78) until it is read.
+struct DewInk;
 struct Palette {
     uint32_t win, pop, btn, btnHover, fg, muted, faint, ok, warn, dangerText, dangerBtn, hilite, ink, accent;
     uint32_t ramInk, ramWarn, ramDanger;  // the taskbar icon, as the taskbar add-on colours its usage
     double tintOpacity, tintLuminosity;
+    const DewInk* dew = nullptr;  // what the Dew look adds; none in the default look
 };
 Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA, 0x99ECEDEE,
                         0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, 0xFFFF7A9E,
@@ -376,6 +384,142 @@ Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3
                          0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, 0xFFE04E78,
                          0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.75, 0.9};
 constexpr double kWarnPercent = 80, kDangerPercent = 90;
+
+// ---- the Dew look ---------------------------------------------------------------
+// Bloom's style 이슬 (Dew), for the window only; the taskbar icon stays as it is. The glass is
+// frosted, with a dark line outside it and a rim inside that is bright at the top. What
+// stands on it is a raised face: a lighter fill with a 1 px light along its top and no
+// outline. A well (a segment's ground) is sunk under a shade instead. A control up to 36
+// tall is a capsule; modules sit kDewGap inside the window and take its corner less that.
+
+struct DewInk {
+    uint32_t edge, rimTop, rimMid, rimLow;  // the line outside the glass; the rim, from its top down
+    uint32_t mod, lift;                     // a module's fill; the light along a raised face's top
+    // A segment's well and its chosen item; the shade over the well's top and the one under the item.
+    uint32_t seg, segOn, wellShade, onShade;
+    // A bar's track; a switch's track while off, its knob and the shade under it; the line between a module's rows.
+    uint32_t thin, off, knob, knobShade, div;
+    // The chosen fill under words (SelectionShade of the accent), the light along its top, the shade along its bottom.
+    uint32_t sel, selTop, selLow;
+};
+DewInk kDewInkDark{0x8C040408, 0x3DFFFFFF, 0x12FFFFFF, 0x0AFFFFFF, 0x12FFFFFF, 0x1CFFFFFF,
+                   0x12FFFFFF, 0x30FFFFFF, 0x3D040408, 0x2E040408,
+                   0x2BFFFFFF, 0x33FFFFFF, 0xFFF4F4F5, 0x4D040408, 0x12FFFFFF,
+                   0xFFCB3967, 0x2EFFFFFF, 0x1F040408};
+DewInk kDewInkLight{0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8, 0x94FAFAFA, 0xE6FAFAFA,
+                    0x11111111, 0xFFFAFAFA, 0x17040408, 0x2E040408,
+                    0x1C111111, 0x26111111, 0xFFFAFAFA, 0x4D040408, 0x0F111111,
+                    0xFFCB3967, 0x33FAFAFA, 0x1A040408};
+// The palettes of the Dew look: the frost as win and pop (a little less see-through than the
+// default window's glass), a raised control as btn, the quieter words a step stronger than
+// on the default window. The rest is the default's.
+Palette kDewDark{0xFF202025, 0xFF202025, 0x1FFFFFFF, 0x2BFFFFFF, 0xFFECEDEE, 0xFFCDCDD5, 0xFFBDBDC7,
+                 0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, 0xFFFF7A9E,
+                 0xFFECEDEE, 0xFFF7B750, 0xFFE5484D, 0.78, 0.9, &kDewInkDark};
+Palette kDewLight{0xFFF2F2F6, 0xFFF2F2F6, 0xD1FAFAFA, 0xF2FAFAFA, 0xFF11181C, 0xFF3F3F46, 0xFF4C4C55,
+                  0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, 0xFFE04E78,
+                  0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.8, 0.92, &kDewInkLight};
+constexpr uint32_t kOnSel = 0xFFFAFAFA;  // words on the chosen fill
+constexpr double kDewWindow = 16, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewCapsuleMax = 36;
+
+// OKLCH: lightness 0 to 1, chroma, hue in degrees. A colour darkened here keeps the hue it
+// is seen as.
+struct Oklch {
+    double l, c, h;
+};
+
+constexpr double kPi = 3.14159265358979323846;
+
+Oklch ToOklch(uint32_t argb) {
+    auto linear = [](BYTE v) {
+        double x = v / 255.0;
+        return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+    };
+    double r = linear(BYTE(argb >> 16)), g = linear(BYTE(argb >> 8)), b = linear(BYTE(argb));
+    double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    double bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    double hue = std::atan2(bb, a) * 180 / kPi;
+    return {0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, std::sqrt(a * a + bb * bb), hue < 0 ? hue + 360 : hue};
+}
+
+// The linear sRGB of (l, c, h) into `rgb`; false when sRGB cannot show it.
+bool OklchFits(double l, double c, double h, double rgb[3]) {
+    double rad = h * kPi / 180, a = c * std::cos(rad), b = c * std::sin(rad);
+    auto cube = [](double v) { return v * v * v; };
+    double l3 = cube(l + 0.3963377774 * a + 0.2158037573 * b);
+    double m3 = cube(l - 0.1055613458 * a - 0.0638541728 * b);
+    double s3 = cube(l - 0.0894841775 * a - 1.2914855480 * b);
+    rgb[0] = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    rgb[1] = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    rgb[2] = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+    return std::all_of(rgb, rgb + 3, [](double v) { return v >= -1e-6 && v <= 1 + 1e-6; });
+}
+
+// The sRGB colour at (l, c, h); past what sRGB shows at this lightness, the most chroma it
+// does show there, found by halving.
+uint32_t FromOklch(double l, double c, double h) {
+    double rgb[3];
+    if (!OklchFits(l, c, h, rgb)) {
+        double lo = 0, hi = c;
+        for (int i = 0; i < 20; i++) {
+            double mid = (lo + hi) / 2;
+            (OklchFits(l, mid, h, rgb) ? lo : hi) = mid;
+        }
+        OklchFits(l, lo, h, rgb);
+    }
+    auto byte = [](double v) {
+        double x = std::clamp(v, 0.0, 1.0);
+        return uint32_t(std::lround((x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055) * 255));
+    };
+    return 0xFF000000u | byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]);
+}
+
+// WCAG contrast of two opaque colours.
+double Contrast(uint32_t a, uint32_t b) {
+    auto luminance = [](uint32_t argb) {
+        auto linear = [](BYTE v) {
+            double x = v / 255.0;
+            return x <= 0.03928 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * linear(BYTE(argb >> 16)) + 0.7152 * linear(BYTE(argb >> 8)) + 0.0722 * linear(BYTE(argb));
+    };
+    double x = luminance(a), y = luminance(b);
+    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
+}
+
+constexpr double kSelContrast = 4.5, kSelStandOut = 1.4, kShadeStep = 0.01;
+
+// The chosen fill, by Bloom's own formula: the accent, darkened a step of OKLCH lightness
+// at a time along its own hue until kOnSel words reach 4.5:1 on it (rose #E04E78 becomes
+// #CB3967); one dark enough already stays as it is.
+uint32_t SelectionShade(uint32_t accent) {
+    uint32_t c = accent | 0xFF000000u;
+    if (Contrast(c, kOnSel) >= kSelContrast) return c;
+    Oklch o = ToOklch(c);
+    for (int k = 1; o.l - k * kShadeStep > 0; k++) {
+        c = FromOklch(o.l - k * kShadeStep, o.c, o.h);
+        if (Contrast(c, kOnSel) >= kSelContrast) return c;
+    }
+    return 0xFF000000u;
+}
+
+// The same in the theme shown. On the dark glass a shade that barely differs from it
+// (gray's, a dark colour of one's own) is lifted to the lightest the words still read on.
+uint32_t SelectionShade(uint32_t accent, bool dark) {
+    uint32_t c = SelectionShade(accent);
+    if (!dark || Contrast(c, kDewDark.pop) >= kSelStandOut) return c;
+    Oklch o = ToOklch(c);
+    uint32_t best = c;
+    for (int k = 1; o.l + k * kShadeStep < 1; k++) {
+        uint32_t lighter = FromOklch(o.l + k * kShadeStep, o.c, o.h);
+        if (Contrast(lighter, kOnSel) < kSelContrast) break;
+        best = lighter;
+    }
+    return best;
+}
 
 // ---- the accent ---------------------------------------------------------------
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
@@ -503,11 +647,14 @@ AccentPair ReadAccent() {
     return WindowsAccent();
 }
 
-// Puts the accent into both palettes; true when it changed.
+// Puts the accent into the palettes; true when it changed. The Dew look's chosen fill is
+// shaded from the light theme's accent in both themes, as Bloom's selected rows are.
 bool ApplyAccent(const AccentPair& a) {
     if (kDark.accent == a.dark && kLight.accent == a.light) return false;
-    kDark.accent = a.dark;
-    kLight.accent = a.light;
+    kDark.accent = kDewDark.accent = a.dark;
+    kLight.accent = kDewLight.accent = a.light;
+    kDewInkDark.sel = SelectionShade(a.light, true);
+    kDewInkLight.sel = SelectionShade(a.light, false);
     return true;
 }
 
@@ -528,11 +675,14 @@ struct Look {
     bool known = false;  // from Bloom; else the taskbar's own theme
     bool dark = true;
     bool glass = true;
+    bool dew = false;  // Bloom's style is 이슬 (Dew)
 };
 Look g_look;
 
-// The add-on's own settings (pill.theme, pill.glass), which Bloom sets to its theme. With
-// "system" the widget follows the taskbar it sits on, PillTaskbar's or Windows' own.
+// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets to its
+// theme, glass and style. With "system" the widget follows the taskbar it sits on,
+// PillTaskbar's or Windows' own. A style other than "dew", or none (an older Bloom writes
+// none), is the default look.
 Look ReadLook() {
     Look look;
     PCWSTR theme = Wh_GetStringSetting(L"pill.theme");
@@ -542,6 +692,9 @@ Look ReadLook() {
     }
     Wh_FreeStringSetting(theme);
     look.glass = Wh_GetIntSetting(L"pill.glass") != 0;
+    PCWSTR style = Wh_GetStringSetting(L"pill.uiStyle");
+    look.dew = style && !wcscmp(style, L"dew");
+    Wh_FreeStringSetting(style);
     return look;
 }
 
@@ -549,6 +702,16 @@ const Palette& PaletteFor(const wux::FrameworkElement& onTaskbar) {
     bool dark = g_look.known ? g_look.dark
                              : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
     return dark ? kDark : kLight;
+}
+
+// The palette the window is drawn with: the widget's, or the Dew look's of the same theme.
+const Palette& WindowPalette(const wux::FrameworkElement& onTaskbar) {
+    const Palette& c = PaletteFor(onTaskbar);
+    return !g_look.dew ? c : &c == &kLight ? kDewLight : kDewDark;
+}
+
+bool IsLight(const Palette& c) {
+    return &c == &kLight || &c == &kDewLight;
 }
 
 wuxm::SolidColorBrush Brush(uint32_t argb) {
@@ -1998,6 +2161,70 @@ wuxc::Border Box(double radius, uint32_t background) {
     return b;
 }
 
+// ---- the Dew look's faces -----------------------------------------------------------
+
+// `def` in the default look, `dew` in the Dew look.
+double Pick(const Palette& c, double def, double dew) {
+    return c.dew ? dew : def;
+}
+
+wux::Thickness Pick(const Palette& c, wux::Thickness def, wux::Thickness dew) {
+    return c.dew ? dew : def;
+}
+
+// The corner of a control `height` tall: `def` in the default look; in the Dew look a
+// capsule's up to kDewCapsuleMax and a module's above it.
+double ControlRadius(const Palette& c, double def, double height) {
+    return !c.dew ? def : height <= kDewCapsuleMax ? height / 2 : kDewModule;
+}
+
+// The window's content width: 326, or in the Dew look what its glass leaves kDewGap inside
+// the line and the rim.
+double Inner(const Palette& c) {
+    return c.dew ? 348 - 2 * (1 + kDewGap) : kInner;
+}
+
+// A brush that runs down an element through `stops` (place 0 to 1, colour).
+wuxm::Brush Downward(std::initializer_list<std::pair<double, uint32_t>> stops) {
+    wuxm::LinearGradientBrush brush;
+    brush.StartPoint({0, 0});
+    brush.EndPoint({0, 1});
+    for (auto [place, argb] : stops) {
+        wuxm::GradientStop stop;
+        stop.Offset(place);
+        stop.Color(Brush(argb).Color());
+        brush.GradientStops().Append(stop);
+    }
+    return brush;
+}
+
+// Makes `face` a face of the Dew look: `fill` with a 1 px line along its top (`top`: a
+// light on a raised face, a shade over a well) and along its bottom (`low`, none by
+// default), the fill reaching under both.
+void Face(const wuxc::Border& face, uint32_t fill, uint32_t top, uint32_t low = 0) {
+    face.Background(Brush(fill));
+    face.BorderThickness({0, 1, 0, 1});
+    face.BorderBrush(Downward({{0, top}, {0.5, top}, {0.5, low}, {1, low}}));
+    face.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+}
+
+// A panel's box: w5, radius 12. In the Dew look a module, raised on the glass.
+wuxc::Border ModuleBox(const Palette& c) {
+    auto box = Box(12, Ink(c, 5));
+    if (c.dew) Face(box, c.dew->mod, c.dew->lift);
+    return box;
+}
+
+// A list on the page: as it is, or in the Dew look inside a module with its rows kDewGap in.
+wux::UIElement Listed(const Palette& c, const wux::UIElement& list) {
+    if (!c.dew) return list;
+    auto box = ModuleBox(c);
+    box.Padding({kDewGap, kDewGap - 1, kDewGap, kDewGap - 1});
+    box.MinHeight(52);
+    box.Child(list);
+    return box;
+}
+
 wuxc::StackPanel HStack(double spacing) {
     wuxc::StackPanel s;
     s.Orientation(wuxc::Orientation::Horizontal);
@@ -2073,20 +2300,27 @@ struct Button {
     wuxc::TextBlock glyph{nullptr}, label{nullptr};
 };
 
-// Height 32 (28 small), radius 8. An empty label makes a 28 square icon button.
+// Height 32 (28 small), radius 8. An empty label makes a 28 square icon button. In the Dew
+// look a capsule, raised unless it is a ghost; an outlined one is raised like a solid one.
 Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small, std::function<void()> action) {
     const Palette& c = *g_c;
+    const DewInk* dew = c.dew;
+    if (dew && kind == Kind::kOutline) kind = Kind::kSolid;
     Button b;
-    b.root = Box(8, 0);
     bool iconOnly = label.empty();
-    b.root.Height(iconOnly || small ? 28 : 32);
+    double height = iconOnly || small ? 28 : 32, side = (small ? 10.0 : 12.0) + Pick(c, 0, 2);
+    b.root = Box(ControlRadius(c, 8, height), 0);
+    b.root.Height(height);
     if (iconOnly) b.root.Width(28);
-    else b.root.Padding({small ? 10.0 : 12.0, 0, small ? 10.0 : 12.0, 0});
-    uint32_t text = kind == Kind::kGhost ? c.muted : kind == Kind::kDanger ? 0xFFFFFFFF : c.fg;
+    else b.root.Padding({side, 0, side, 0});
+    uint32_t text = kind == Kind::kGhost ? c.muted : kind == Kind::kDanger ? (dew ? kOnSel : 0xFFFFFFFF) : c.fg;
     uint32_t bg = kind == Kind::kSolid ? c.btn : kind == Kind::kDanger ? c.dangerBtn : 0;
     uint32_t hover = kind == Kind::kSolid ? c.btnHover : kind == Kind::kDanger ? c.dangerBtn : Ink(c, 8);
     b.root.Background(Brush(bg));
-    if (kind == Kind::kOutline || (kind == Kind::kSolid && &c == &kLight)) {
+    if (dew) {
+        if (kind == Kind::kDanger) Face(b.root, bg, dew->selTop, dew->selLow);
+        else if (kind == Kind::kSolid) Face(b.root, bg, dew->lift);
+    } else if (kind == Kind::kOutline || (kind == Kind::kSolid && &c == &kLight)) {
         b.root.BorderThickness({1, 1, 1, 1});
         b.root.BorderBrush(Brush(Ink(c, kind == Kind::kOutline ? 25 : 10)));
     }
@@ -2140,20 +2374,34 @@ struct Segment {
         s->on = index;
         for (size_t i = 0; i < s->items.size(); i++) {
             bool sel = int(i) == index;
-            s->items[i].Background(Brush(sel ? Ink(c, 15) : 0));
-            s->labels[i].Foreground(Brush(sel ? c.fg : c.faint));
+            s->items[i].Background(Brush(sel ? (c.dew ? c.dew->segOn : Ink(c, 15)) : 0));
+            if (c.dew) {  // the chosen item stands over a shade along its bottom
+                uint32_t shade = sel ? c.dew->onShade : 0;
+                s->items[i].BorderBrush(Downward({{0, 0}, {0.5, 0}, {0.5, shade}, {1, shade}}));
+            }
+            s->labels[i].Foreground(Brush(sel ? c.fg : Quiet(c)));
         }
+    }
+
+    // An item that is not the chosen one: faint, or in the Dew look a step quieter than the words.
+    static uint32_t Quiet(const Palette& c) {
+        return c.dew ? c.muted : c.faint;
     }
 };
 
 // w5 track, radius 8, 2 inside; items radius 6, 12 px 500. `fill` spreads the items evenly.
+// In the Dew look the track is a capsule well and the chosen item a lighter capsule in it.
 Segment MakeSegment(std::initializer_list<std::wstring> names, bool fill, double height, int on,
                     std::function<void(int)> picked) {
     const Palette& c = *g_c;
     Segment seg;
     seg.s = std::make_shared<Segment::State>();
-    seg.root = Box(8, Ink(c, 5));
+    seg.root = Box(ControlRadius(c, 8, height + 4), Ink(c, 5));
     seg.root.Padding({2, 2, 2, 2});
+    if (c.dew) {
+        Face(seg.root, c.dew->seg, c.dew->wellShade);
+        seg.root.Padding({2, 1, 2, 1});  // with the face's two lines, 2 as before
+    }
     wuxc::Grid row;
     row.ColumnSpacing(2);
     int i = 0;
@@ -2161,9 +2409,10 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, bool fill, double
         wuxc::ColumnDefinition col;
         col.Width(fill ? wux::GridLength{1, wux::GridUnitType::Star} : wux::GridLengthHelper::Auto());
         row.ColumnDefinitions().Append(col);
-        auto item = Box(6, 0);
+        auto item = Box(ControlRadius(c, 6, height), 0);
         item.Height(height);
-        item.Padding({10, 0, 10, 0});
+        item.Padding({Pick(c, 10, 14), 0, Pick(c, 10, 14), 0});
+        if (c.dew) Face(item, 0, 0);  // the chosen one's shade is set by Select
         auto label = Text(name, 12, c.faint, 500);
         label.HorizontalAlignment(wux::HorizontalAlignment::Center);
         item.Child(label);
@@ -2174,7 +2423,7 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, bool fill, double
         auto state = seg.s;
         OnHover(
             item, [label, cp = &c] { label.Foreground(Brush(cp->fg)); },
-            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : cp->faint)); });
+            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : Segment::Quiet(*cp))); });
         OnClick(item, [seg, i, picked] {
             auto copy = seg;
             copy.Select(i);
@@ -2188,10 +2437,11 @@ Segment MakeSegment(std::initializer_list<std::wstring> names, bool fill, double
 }
 
 // ---- keys: on = filled with a check, off = outline only ---------------------------
+// In the Dew look a capsule: raised while off, the chosen fill under kOnSel words while on.
 
 wuxc::Border MakeKey(const std::wstring& label, bool on, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
-    auto key = Box(8, 0);
+    auto key = Box(ControlRadius(c, 8, 28), 0);
     key.Height(28);
     auto content = HStack(6);
     content.VerticalAlignment(wux::VerticalAlignment::Center);
@@ -2203,16 +2453,22 @@ wuxc::Border MakeKey(const std::wstring& label, bool on, std::function<void(bool
     auto state = std::make_shared<bool>(on);
     auto paint = [key, check, text, state, cp = &c] {
         bool v = *state;
-        key.Background(Brush(v ? cp->btn : 0));
-        key.BorderThickness({1, 1, 1, 1});
-        key.BorderBrush(Brush(v ? (cp == &kLight ? Ink(*cp, 10) : 0) : Ink(*cp, 15)));
+        if (const DewInk* dew = cp->dew) {
+            Face(key, v ? dew->sel : cp->btn, v ? dew->selTop : dew->lift, v ? dew->selLow : 0);
+            check.Foreground(Brush(kOnSel));
+        } else {
+            key.Background(Brush(v ? cp->btn : 0));
+            key.BorderThickness({1, 1, 1, 1});
+            key.BorderBrush(Brush(v ? (cp == &kLight ? Ink(*cp, 10) : 0) : Ink(*cp, 15)));
+        }
         key.Padding({v ? 9.0 : 12.0, 0, 12, 0});
         check.Visibility(v ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-        text.Foreground(Brush(v ? cp->fg : cp->faint));
+        text.Foreground(Brush(cp->dew ? (v ? kOnSel : cp->fg) : v ? cp->fg : cp->faint));
     };
     paint();
     OnHover(
-        key, [key, state, cp = &c] { if (!*state) key.Background(Brush(Ink(*cp, 5))); }, [paint] { paint(); });
+        key, [key, state, cp = &c] { if (!*state) key.Background(Brush(cp->dew ? cp->btnHover : Ink(*cp, 5))); },
+        [paint] { paint(); });
     OnClick(key, [state, paint, changed] {
         *state = !*state;
         paint();
@@ -2223,8 +2479,43 @@ wuxc::Border MakeKey(const std::wstring& label, bool on, std::function<void(bool
 
 // ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
 
+// The Dew look's switch: a 38 x 22 capsule, the accent while on, and a round knob that
+// crosses it over its own shade.
+wuxc::Border DewSwitch(bool on, std::function<void(bool)> changed) {
+    const Palette& c = *g_c;
+    auto track = Box(11, 0);
+    track.Width(38);
+    track.Height(22);
+    wuxc::Canvas canvas;
+    wuxs::Ellipse shade, knob;
+    for (auto* e : {&shade, &knob}) {
+        e->Width(18);
+        e->Height(18);
+        canvas.Children().Append(*e);
+    }
+    shade.Fill(Brush(c.dew->knobShade));
+    knob.Fill(Brush(c.dew->knob));
+    wuxc::Canvas::SetTop(shade, 3);
+    wuxc::Canvas::SetTop(knob, 2);
+    track.Child(canvas);
+    auto state = std::make_shared<bool>(on);
+    auto paint = [track, shade, knob, state, cp = &c] {
+        bool v = *state;
+        track.Background(Brush(v ? cp->accent : cp->dew->off));
+        for (auto& e : {shade, knob}) wuxc::Canvas::SetLeft(e, v ? 18 : 2);
+    };
+    paint();
+    OnClick(track, [state, paint, changed] {
+        *state = !*state;
+        paint();
+        changed(*state);
+    });
+    return track;
+}
+
 wuxc::Border MakeSwitch(bool on, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
+    if (c.dew) return DewSwitch(on, std::move(changed));
     auto track = Box(11, 0);
     track.Width(40);
     track.Height(22);
@@ -2304,14 +2595,19 @@ void StyleTextBox(const wuxc::TextBox& box, const Palette& c) {
     res.Insert(box_value(L"TextControlBorderThemeThickness"), XamlBox(wux::Thickness{0, 0, 0, 0}));
 }
 
-// w8 field, height 28, radius 8: the number, then its unit in the faint colour.
+// w8 field, height 28, radius 8: the number, then its unit in the faint colour. In the Dew
+// look a raised capsule.
 wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<void(int)> changed) {
     const Palette& c = *g_c;
-    auto field = Box(8, Ink(c, 8));
+    auto field = Box(ControlRadius(c, 8, 28), Ink(c, 8));
     field.Height(28);
-    field.Padding({10, 0, 10, 0});
-    field.BorderThickness({1, 1, 1, 1});
-    field.BorderBrush(Brush(0));
+    field.Padding({Pick(c, 10, 12), 0, Pick(c, 10, 12), 0});
+    if (c.dew) {
+        Face(field, c.btn, c.dew->lift);
+    } else {
+        field.BorderThickness({1, 1, 1, 1});
+        field.BorderBrush(Brush(0));
+    }
     auto row = HStack(3);
     row.VerticalAlignment(wux::VerticalAlignment::Center);
     wuxc::TextBox box;
@@ -2344,8 +2640,13 @@ wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<voi
         long v = wcstol(text.c_str(), &end, 10);
         set(end && end != text.c_str() ? int(v) : *current);
     };
-    OnHover(
-        field, [field, cp = &c] { field.BorderBrush(Brush(Ink(*cp, 25))); }, [field] { field.BorderBrush(Brush(0)); });
+    if (c.dew)
+        OnHover(
+            field, [field, cp = &c] { field.Background(Brush(cp->btnHover)); },
+            [field, cp = &c] { field.Background(Brush(cp->btn)); });
+    else
+        OnHover(
+            field, [field, cp = &c] { field.BorderBrush(Brush(Ink(*cp, 25))); }, [field] { field.BorderBrush(Brush(0)); });
     OnClick(field, [box] {
         box.Focus(wux::FocusState::Programmatic);
         box.SelectAll();
@@ -2368,14 +2669,21 @@ wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<voi
 
 // ---- panels, rows, section heads ----------------------------------------------------------
 
-// A w5 panel, radius 12; its rows are parted by a w5 line.
+// A w5 panel, radius 12; its rows are parted by a w5 line. In the Dew look a module, the
+// line between its rows 12 in from its sides.
 wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows) {
     const Palette& c = *g_c;
-    auto panel = Box(12, Ink(c, 5));
+    auto panel = ModuleBox(c);
     auto stack = VStack(0);
     for (size_t i = 0; i < rows.size(); i++) {
         wuxc::Border wrap;
-        if (i) {
+        if (i && c.dew) {
+            wuxs::Rectangle line;
+            line.Height(1);
+            line.Margin({12, 0, 12, 0});
+            line.Fill(Brush(c.dew->div));
+            stack.Children().Append(line);
+        } else if (i) {
             wrap.BorderThickness({0, 1, 0, 0});
             wrap.BorderBrush(Brush(Ink(c, 5)));
         }
@@ -2415,7 +2723,7 @@ wuxc::Grid OptionRow(const wux::FrameworkElement& lead, const std::wstring& titl
 wuxc::Grid SectionHead(const std::wstring& title, const std::wstring& end = {}) {
     const Palette& c = *g_c;
     auto g = Columns({-1, 0}, 8);
-    g.Margin({2, 16, 2, 6});
+    g.Margin(Pick(c, {2, 16, 2, 6}, {12, 12, 12, 7}));
     g.Children().Append(Text(title, 12, c.muted, 600));
     if (!end.empty()) g.Children().Append(InColumn(Text(end, 12, c.faint), 1));
     return g;
@@ -2423,7 +2731,7 @@ wuxc::Grid SectionHead(const std::wstring& title, const std::wstring& end = {}) 
 
 wuxc::TextBlock Help(const std::wstring& s) {
     auto t = Wrapped(s, 12, g_c->faint);
-    t.Margin({2, 6, 2, 0});
+    t.Margin(Pick(*g_c, {2, 6, 2, 0}, {12, 6, 12, 0}));
     return t;
 }
 
@@ -2445,7 +2753,7 @@ Bar MakeBar(double width, double height) {
     bar.track.Width(width);
     bar.track.Height(height);
     bar.track.CornerRadius({height / 2, height / 2, height / 2, height / 2});
-    bar.track.Background(Brush(Ink(*g_c, 8)));
+    bar.track.Background(Brush(g_c->dew ? g_c->dew->thin : Ink(*g_c, 8)));
     bar.track.HorizontalAlignment(wux::HorizontalAlignment::Left);
     bar.fill = wuxc::Border();
     bar.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
@@ -2525,10 +2833,11 @@ struct PanelState {
     Page page = Page::kClean;
     // clean page
     wuxc::TextBlock hero{nullptr}, heroSub{nullptr}, commitText{nullptr}, cacheText{nullptr};
+    wuxc::TextBlock cpuHero{nullptr};  // the Dew look's processor module
     wuxc::TextBlock result{nullptr}, resultMark{nullptr}, autoEnd{nullptr}, exclEnd{nullptr}, noticeText{nullptr};
     Button cleanButton;
     wuxc::Border notice{nullptr};
-    Bar big, commitBar, cacheBar;
+    Bar big, commitBar, cacheBar, cpuBar;
     // programs page
     wuxc::StackPanel list{nullptr};
     wuxc::TextBlock foot{nullptr}, toast{nullptr}, colCpu{nullptr}, colMem{nullptr};
@@ -2583,11 +2892,11 @@ void InstallHelper(bool remove) {
     });
 }
 
-wux::UIElement BuildClean() {
+// The top of the clean page: the memory in use as a big percent, what that is in GB beside
+// it, and its bar.
+void BuildHero(const wuxc::StackPanel& page) {
     auto& p = *g_panel;
     const Palette& c = *p.c;
-    auto page = VStack(0);
-
     auto hero = HStack(10);
     hero.Margin({2, 16, 2, 8});
     p.hero = Text(L"", 26, c.fg, 500);
@@ -2602,6 +2911,49 @@ wux::UIElement BuildClean() {
     p.big = MakeBar(kInner - 4, 4);
     p.big.track.Margin({2, 0, 2, 0});
     page.Children().Append(p.big.track);
+}
+
+// The same in the Dew look: memory and the processor as two modules side by side, each a
+// big percent over its bar; memory's GB stand beside its name.
+void BuildTiles(const wuxc::StackPanel& page) {
+    auto& p = *g_panel;
+    const Palette& c = *p.c;
+    constexpr double kPad = 12;
+    double width = (Inner(c) - kDewGap) / 2;
+    auto tiles = Columns({-1, -1}, kDewGap);
+    auto tile = [&](const std::wstring& name, wuxc::TextBlock& percent, wuxc::TextBlock* beside, Bar& bar, int column) {
+        auto box = ModuleBox(c);
+        box.Padding({kPad, 7, kPad, 10});
+        auto stack = VStack(0);
+        auto head = Columns({-1, 0}, 8);
+        head.Children().Append(Text(name, 12, c.muted));
+        if (beside) {
+            *beside = Text(L"", 12, c.faint);
+            head.Children().Append(InColumn(*beside, 1));
+        }
+        stack.Children().Append(head);
+        percent = Text(L"", 26, c.fg);
+        percent.TextTrimming(wux::TextTrimming::None);
+        percent.Margin({0, 3, 0, 0});
+        stack.Children().Append(percent);
+        bar = MakeBar(width - 2 * kPad, 4);
+        bar.track.Margin({0, 7, 0, 0});
+        stack.Children().Append(bar.track);
+        box.Child(stack);
+        tiles.Children().Append(InColumn(box, column));
+    };
+    tile(T(L"메모리", L"Memory"), p.hero, &p.heroSub, p.big, 0);
+    tile(L"CPU", p.cpuHero, nullptr, p.cpuBar, 1);
+    page.Children().Append(tiles);
+}
+
+wux::UIElement BuildClean() {
+    auto& p = *g_panel;
+    const Palette& c = *p.c;
+    auto page = VStack(0);
+
+    if (c.dew) BuildTiles(page);
+    else BuildHero(page);
 
     auto metric = [&](PCWSTR label, wuxc::TextBlock& value, Bar& bar) {
         auto box = VStack(6);
@@ -2611,18 +2963,18 @@ wux::UIElement BuildClean() {
         value = Text(L"", 12, c.fg, 500);
         head.Children().Append(InColumn(value, 1));
         box.Children().Append(head);
-        bar = MakeBar(kInner - 24, 2);
+        bar = MakeBar(Inner(c) - 24, 2);
         box.Children().Append(bar.track);
         return box;
     };
     auto metrics = PanelOf({metric(T(L"커밋 (페이지 파일 포함)", L"Committed (incl. page file)"), p.commitText, p.commitBar),
                             metric(T(L"시스템 캐시", L"System cache"), p.cacheText, p.cacheBar)});
-    metrics.Margin({0, 14, 0, 0});
+    metrics.Margin({0, Pick(c, 14, kDewGap), 0, 0});
     page.Children().Append(metrics);
 
     // Without the helper only part of it runs: say so, with the way to get the rest.
-    p.notice = Box(12, Ink(c, 5));
-    p.notice.Margin({0, 8, 0, 0});
+    p.notice = ModuleBox(c);
+    p.notice.Margin({0, Pick(c, 8, kDewGap), 0, 0});
     p.notice.Padding({12, 10, 10, 10});
     auto noticeRow = Columns({0, -1, 0}, 10);
     noticeRow.Children().Append(Glyph(kGlyphShield, 14, c.muted));
@@ -2640,7 +2992,11 @@ wux::UIElement BuildClean() {
         RefreshClean();
     });
     if (auto content = p.cleanButton.root.Child().try_as<wuxc::StackPanel>()) content.Children().InsertAt(0, Sparkle(c.fg));
-    p.cleanButton.root.Margin({0, 12, 0, 0});
+    if (c.dew) {  // the window's main button: 40 tall, so a module's corner rather than a capsule's
+        p.cleanButton.root.Height(40);
+        p.cleanButton.root.CornerRadius({kDewModule, kDewModule, kDewModule, kDewModule});
+    }
+    p.cleanButton.root.Margin({0, Pick(c, 12, kDewGap), 0, 0});
     page.Children().Append(p.cleanButton.root);
 
     auto result = HStack(6);
@@ -2653,10 +3009,16 @@ wux::UIElement BuildClean() {
     page.Children().Append(result);
 
     wuxc::Border links;
-    links.Margin({0, 12, 0, 0});
-    links.Padding({0, 6, 0, 0});
-    links.BorderThickness({0, 1, 0, 0});
-    links.BorderBrush(Brush(Ink(c, 8)));
+    if (c.dew) {  // a module of their own, its rows kDewGap in
+        links = ModuleBox(c);
+        links.Margin({0, 8, 0, 0});
+        links.Padding({kDewGap, kDewGap - 1, kDewGap, kDewGap - 1});
+    } else {
+        links.Margin({0, 12, 0, 0});
+        links.Padding({0, 6, 0, 0});
+        links.BorderThickness({0, 1, 0, 0});
+        links.BorderBrush(Brush(Ink(c, 8)));
+    }
     auto linkStack = VStack(0);
     auto link = [&](PCWSTR glyph, PCWSTR label, wuxc::TextBlock& end) {
         auto row = Box(8, 0);
@@ -2682,31 +3044,43 @@ wux::UIElement BuildClean() {
     return page;
 }
 
+// A big percent: the number, a smaller and quieter % after it, and when `alert` a warning
+// mark before it, all in the danger colour.
+void ShowPercent(const wuxc::TextBlock& text, int percent, bool alert, const Palette& c) {
+    text.Inlines().Clear();
+    if (alert) {
+        wux::Documents::Run mark;
+        mark.Text(std::wstring(kGlyphWarn) + L" ");
+        mark.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+        mark.FontSize(18);
+        text.Inlines().Append(mark);
+    }
+    wux::Documents::Run number, unit;
+    number.Text(std::to_wstring(percent));
+    unit.Text(L"%");
+    unit.FontSize(15);
+    unit.Foreground(Brush(c.muted));
+    text.Inlines().Append(number);
+    text.Inlines().Append(unit);
+    text.Foreground(Brush(alert ? c.dangerText : c.fg));
+    text.FontWeight(Weight(alert ? 600 : c.dew ? 400 : 500));
+}
+
 void RefreshClean() {
     if (!g_panel || g_panel->page != Page::kClean || !g_panel->hero) return;
     auto& p = *g_panel;
     const Palette& c = *p.c;
     const Mem& m = g_mem;
     bool alert = m.percent >= kDangerPercent;
-    p.hero.Inlines().Clear();
-    if (alert) {
-        wux::Documents::Run mark;
-        mark.Text(std::wstring(kGlyphWarn) + L" ");
-        mark.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-        mark.FontSize(18);
-        p.hero.Inlines().Append(mark);
-    }
-    wux::Documents::Run number, unit;
-    number.Text(std::to_wstring(g_percent));
-    unit.Text(L"%");
-    unit.FontSize(15);
-    unit.Foreground(Brush(c.muted));
-    p.hero.Inlines().Append(number);
-    p.hero.Inlines().Append(unit);
-    p.hero.Foreground(Brush(alert ? c.dangerText : c.fg));
-    p.hero.FontWeight(Weight(alert ? 600 : 500));
-    p.heroSub.Text(Format(T(L"%s GB / %s GB 사용 중", L"%s GB / %s GB in use"), Gb(m.used).c_str(), Gb(m.total).c_str()));
+    ShowPercent(p.hero, g_percent, alert, c);
+    p.heroSub.Text(c.dew ? Format(L"%s / %s GB", Gb(m.used).c_str(), Gb(m.total).c_str())
+                         : Format(T(L"%s GB / %s GB 사용 중", L"%s GB / %s GB in use"), Gb(m.used).c_str(),
+                                  Gb(m.total).c_str()));
     p.big.Set(m.percent / 100, BarColor(c, m.percent));
+    if (p.cpuHero) {
+        ShowPercent(p.cpuHero, g_cpu, false, c);
+        p.cpuBar.Set(g_cpu / 100.0, c.accent);
+    }
     double commit = m.commitLimit ? double(m.commit) / double(m.commitLimit) : 0;
     p.commitText.Text(Format(L"%s / %s GB", Gb(m.commit).c_str(), Gb(m.commitLimit).c_str()));
     p.commitBar.Set(commit, c.accent);
@@ -2769,7 +3143,7 @@ void PaintRow(Row& r) {
     r.title.Text(r.name);
     r.badges.Children().Clear();
     auto badge = [&](const std::wstring& text, bool warn) {
-        auto b = Box(6, warn ? WithAlpha(c.warn, 0x2E) : Ink(c, 8));
+        auto b = Box(ControlRadius(c, 6, 18), warn ? WithAlpha(c.warn, 0x2E) : Ink(c, 8));
         b.Height(18);
         b.Padding({5, 0, 5, 0});
         auto row = HStack(3);
@@ -2918,12 +3292,13 @@ void SetRowBar(Row& r, double fraction) {
 }
 
 // A w8 search field, height 28: `changed` gets the lower-cased text as it is typed.
-// `focus` puts the caret in it once it is on screen.
+// `focus` puts the caret in it once it is on screen. In the Dew look a raised capsule.
 wuxc::Border SearchField(const Palette& c, const std::wstring& text, std::function<void(const std::wstring&)> changed,
                          bool focus = false) {
-    auto search = Box(8, Ink(c, 8));
+    auto search = Box(ControlRadius(c, 8, 28), Ink(c, 8));
     search.Height(28);
-    search.Padding({10, 0, 10, 0});
+    search.Padding({Pick(c, 10, 12), 0, Pick(c, 10, 12), 0});
+    if (c.dew) Face(search, c.btn, c.dew->lift);
     auto searchRow = Columns({0, -1}, 8);
     searchRow.Children().Append(Glyph(kGlyphSearch, 12, c.faint));
     wuxc::TextBox box;
@@ -2947,7 +3322,7 @@ wux::UIElement BuildPrograms() {
     auto page = VStack(0);
 
     auto tools = Columns({-1, 0}, 6);
-    tools.Margin({0, 10, 0, 0});
+    tools.Margin({0, Pick(c, 10, 0), 0, 0});
     tools.Children().Append(SearchField(c, p.filter, [](const std::wstring& text) {
         g_panel->filter = text;
         RefreshPrograms();
@@ -2962,7 +3337,7 @@ wux::UIElement BuildPrograms() {
     page.Children().Append(tools);
 
     auto cols = Columns({-1, kColCpu, kColMem}, 8);
-    cols.Padding({42, 10, 8, 4});
+    cols.Padding(Pick(c, {42, 10, 8, 4}, {42 + kDewGap, 9, 8 + kDewGap, 5}));  // over the rows' columns
     cols.Children().Append(Text(T(L"프로그램", L"Programs"), 11, c.faint));
     p.colCpu = Text(L"CPU", 11, c.faint);
     p.colCpu.HorizontalAlignment(wux::HorizontalAlignment::Right);
@@ -2978,11 +3353,11 @@ wux::UIElement BuildPrograms() {
     scroll.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Hidden);
     p.list = VStack(1);
     scroll.Content(p.list);
-    page.Children().Append(scroll);
+    page.Children().Append(Listed(c, scroll));
 
-    p.toastBox = Box(10, Ink(c, 8));
+    p.toastBox = c.dew ? ModuleBox(c) : Box(10, Ink(c, 8));
     p.toastBox.Padding({12, 9, 12, 9});
-    p.toastBox.Margin({0, 8, 0, 0});
+    p.toastBox.Margin({0, Pick(c, 8, kDewGap), 0, 0});
     auto toastRow = Columns({0, -1}, 10);
     toastRow.Children().Append(Glyph(kGlyphCheck, 12, c.ok));
     p.toast = Wrapped(L"", 12, c.fg);
@@ -2994,7 +3369,7 @@ wux::UIElement BuildPrograms() {
     wuxc::Border footLine;
     footLine.BorderThickness({0, 1, 0, 0});
     footLine.BorderBrush(Brush(Ink(c, 8)));
-    footLine.Padding({4, 8, 4, 0});
+    footLine.Padding(Pick(c, {4, 8, 4, 0}, {12, 8, 12, 5}));
     footLine.Margin({0, 8, 0, 0});
     p.foot = Text(L"", 12, c.faint);
     footLine.Child(p.foot);
@@ -3308,16 +3683,21 @@ wux::UIElement BuildSettings() {
                                  SavePrefs();
                                  OnShowChanged();
                              });
-    shows.root.Margin({0, 0, 0, 6});
+    shows.root.Margin({0, 0, 0, Pick(c, 6, kDewGap)});
     page.Children().Append(shows.root);
     Meter sample = g_prefs.show == Show::kCpu ? Meter::kCpu : Meter::kMemory;
-    auto styles = Columns({-1, -1, -1}, 6);
+    auto styles = Columns({-1, -1, -1}, Pick(c, 6, kDewGap));
     for (int i = 0; i < 3; i++) {
         bool on = int(g_prefs.icon) == i;
-        auto chip = Box(8, on ? c.btn : 0);
+        // In the Dew look the chosen one is the lighter face inside the same ring; the others are raised.
+        auto chip = Box(ControlRadius(c, 8, 40), on ? (c.dew ? c.dew->segOn : c.btn) : 0);
         chip.Height(40);
-        chip.BorderThickness({on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0});
-        chip.BorderBrush(Brush(Ink(c, on ? 25 : 15)));
+        if (c.dew && !on) {
+            Face(chip, c.btn, c.dew->lift);
+        } else {
+            chip.BorderThickness({on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0});
+            chip.BorderBrush(Brush(Ink(c, on ? 25 : 15)));
+        }
         MeterIcon icon;
         icon.Build(sample, 16.0 / kH);
         g_keep.insert(g_keep.end(), icon.handlers.begin(), icon.handlers.end());  // the page's from here
@@ -3326,7 +3706,9 @@ wux::UIElement BuildSettings() {
         icon.canvas.VerticalAlignment(wux::VerticalAlignment::Center);
         chip.Child(icon.canvas);
         if (!on)
-            OnHover(chip, [chip, cp = &c] { chip.Background(Brush(Ink(*cp, 5))); }, [chip] { chip.Background(Brush(0)); });
+            OnHover(
+                chip, [chip, cp = &c] { chip.Background(Brush(cp->dew ? cp->btnHover : Ink(*cp, 5))); },
+                [chip, cp = &c] { chip.Background(Brush(cp->dew ? cp->btn : 0)); });
         OnClick(chip, [i] {
             g_prefs.icon = IconStyle(i);
             SavePrefs();
@@ -3412,21 +3794,29 @@ wux::UIElement BuildSettings() {
         }
         page.Children().Append(PanelOf(rows));
     }
-    // The dashed "add" box: a dashed rectangle under the label.
+    // The dashed "add" box: a dashed rectangle under the label. In the Dew look, where a
+    // face has no outline, a raised capsule.
     wuxc::Grid add;
     add.Height(36);
-    add.Margin({0, 6, 0, 0});
+    add.Margin({0, Pick(c, 6, kDewGap), 0, 0});
     add.Background(Brush(0));
-    wuxs::Rectangle dash;
-    dash.RadiusX(12);
-    dash.RadiusY(12);
-    dash.Stroke(Brush(Ink(c, 25)));
-    dash.StrokeThickness(1);
-    wuxm::DoubleCollection dashes;
-    dashes.Append(4);
-    dashes.Append(3);
-    dash.StrokeDashArray(dashes);
-    add.Children().Append(dash);
+    wuxc::Border face{nullptr};
+    if (c.dew) {
+        face = Box(ControlRadius(c, 12, 36), 0);
+        Face(face, c.btn, c.dew->lift);
+        add.Children().Append(face);
+    } else {
+        wuxs::Rectangle dash;
+        dash.RadiusX(12);
+        dash.RadiusY(12);
+        dash.Stroke(Brush(Ink(c, 25)));
+        dash.StrokeThickness(1);
+        wuxm::DoubleCollection dashes;
+        dashes.Append(4);
+        dashes.Append(3);
+        dash.StrokeDashArray(dashes);
+        add.Children().Append(dash);
+    }
     auto addLabel = HStack(6);
     addLabel.HorizontalAlignment(wux::HorizontalAlignment::Center);
     addLabel.VerticalAlignment(wux::VerticalAlignment::Center);
@@ -3437,13 +3827,15 @@ wux::UIElement BuildSettings() {
     add.Children().Append(addLabel);
     OnHover(
         add,
-        [add, addGlyph, addText, cp = &c] {
-            add.Background(Brush(Ink(*cp, 5)));
+        [add, face, addGlyph, addText, cp = &c] {
+            if (face) face.Background(Brush(cp->btnHover));
+            else add.Background(Brush(Ink(*cp, 5)));
             addGlyph.Foreground(Brush(cp->fg));
             addText.Foreground(Brush(cp->fg));
         },
-        [add, addGlyph, addText, cp = &c] {
-            add.Background(Brush(0));
+        [add, face, addGlyph, addText, cp = &c] {
+            if (face) face.Background(Brush(cp->btn));
+            else add.Background(Brush(0));
             addGlyph.Foreground(Brush(cp->muted));
             addText.Foreground(Brush(cp->muted));
         });
@@ -3507,10 +3899,25 @@ wux::UIElement BuildPicker() {
         auto tile = MakeTile(22, 7, label);
         tile.root.VerticalAlignment(wux::VerticalAlignment::Center);
         g.Children().Append(tile.root);
-        g.Children().Append(InColumn(Text(label, 13, c.fg), 1));
-        g.Children().Append(InColumn(Text(key, 12, c.faint), 2));
+        auto name = Text(label, 13, c.fg), exe = Text(key, 12, c.faint);
+        g.Children().Append(InColumn(name, 1));
+        g.Children().Append(InColumn(exe, 2));
         row.Child(g);
-        OnHover(row, [row, cp = &c] { row.Background(Brush(Ink(*cp, 8))); }, [row] { row.Background(Brush(0)); });
+        if (c.dew)  // a list to pick from is a menu: the line under the pointer takes the chosen fill
+            OnHover(
+                row,
+                [row, name, exe, cp = &c] {
+                    row.Background(Brush(cp->dew->sel));
+                    name.Foreground(Brush(kOnSel));
+                    exe.Foreground(Brush(kOnSel));
+                },
+                [row, name, exe, cp = &c] {
+                    row.Background(Brush(0));
+                    name.Foreground(Brush(cp->fg));
+                    exe.Foreground(Brush(cp->faint));
+                });
+        else
+            OnHover(row, [row, cp = &c] { row.Background(Brush(Ink(*cp, 8))); }, [row] { row.Background(Brush(0)); });
         std::wstring k = key;
         OnClick(row, [k] {
             if (g_prefs.exclude.size() < 200) g_prefs.exclude.push_back(k);
@@ -3521,8 +3928,8 @@ wux::UIElement BuildPicker() {
         entries->push_back({row, Lower(label) + L"\n" + key});
     }
     page.Children().Append(none);
-    auto frame = VStack(8);
-    frame.Margin({0, 8, 0, 0});
+    auto frame = VStack(Pick(c, 8, kDewGap));
+    frame.Margin({0, Pick(c, 8, 0), 0, 0});
     frame.Children().Append(SearchField(c, L"", [entries, none](const std::wstring& text) {
         bool any = false;
         for (auto& e : *entries) {
@@ -3532,7 +3939,7 @@ wux::UIElement BuildPicker() {
         }
         none.Visibility(any || entries->empty() ? wux::Visibility::Collapsed : wux::Visibility::Visible);
     }, true));
-    frame.Children().Append(Scrolled(page, 444));
+    frame.Children().Append(Listed(c, Scrolled(page, 444)));
     return frame;
 }
 
@@ -3572,6 +3979,7 @@ void ShowPage(Page page) {
     g_c = p.c;
     p.page = page;
     p.hero = nullptr;
+    p.cpuHero = nullptr;
     p.list = nullptr;
     ReleaseHandlers();
     wux::UIElement content{nullptr};
@@ -3612,8 +4020,9 @@ void AllowHostBackdrop() {
         0);
 }
 
-// The flyout's own presenter shows nothing: the bubble inside draws the glass.
-wux::Style BarePresenter() {
+// The flyout's own presenter shows nothing: the bubble inside draws the glass. In the Dew
+// look (`dew`) it has the bubble's corner and casts the window's shadow.
+wux::Style BarePresenter(bool dew) {
     wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
     auto setters = style.Setters();
     auto set = [&](const wux::DependencyProperty& property, const wf::IInspectable& value) {
@@ -3622,8 +4031,9 @@ wux::Style BarePresenter() {
     set(wuxc::Control::PaddingProperty(), XamlBox(wux::Thickness{}));
     set(wuxc::Control::BackgroundProperty(), Brush(0));
     set(wuxc::Control::BorderThicknessProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{}));
-    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(false));
+    double corner = dew ? kDewWindow + 1 : 0;
+    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{corner, corner, corner, corner}));
+    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(dew));
     set(wux::FrameworkElement::MinWidthProperty(), box_value(0.0));
     set(wux::FrameworkElement::MinHeightProperty(), box_value(0.0));
     set(wux::FrameworkElement::MaxWidthProperty(), box_value(10000.0));
@@ -3642,6 +4052,23 @@ void ClosePanel() {
         if (panel->flyout) panel->flyout.Hide();
     } catch (...) {
     }
+}
+
+// The window in the Dew look: `bubble` becomes the dark line outside the glass, and the
+// glass inside it holds `content` kDewGap in, under a rim that is bright at the top.
+void DewGlass(const wuxc::Border& bubble, const wux::UIElement& content, const Palette& c) {
+    const DewInk& dew = *c.dew;
+    bubble.CornerRadius({kDewWindow + 1, kDewWindow + 1, kDewWindow + 1, kDewWindow + 1});
+    bubble.BorderThickness({1, 1, 1, 1});
+    bubble.BorderBrush(Brush(dew.edge));
+    auto glass = Box(kDewWindow, 0);
+    glass.Background(GlassBrush(c));
+    glass.BorderThickness({1, 1, 1, 1});
+    glass.BorderBrush(Downward({{0, dew.rimTop}, {0.35, dew.rimMid}, {1, dew.rimLow}}));
+    glass.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
+    glass.Padding({kDewGap - 1, kDewGap - 1, kDewGap - 1, kDewGap - 1});
+    glass.Child(content);
+    bubble.Child(glass);
 }
 
 // ---- one add-on window open at a time --------------------------------------------
@@ -3779,7 +4206,7 @@ void TogglePanel(Widget& w) {
     g_panel = std::make_unique<PanelState>();
     auto& p = *g_panel;
     p.taskbar = w.taskbar;
-    p.c = &PaletteFor(w.root);
+    p.c = &WindowPalette(w.root);
     g_c = p.c;
     const Palette& c = *p.c;
     g_mem = ReadMem();
@@ -3787,21 +4214,30 @@ void TogglePanel(Widget& w) {
     // Width 348, padding 10, radius 12, a w8 edge.
     p.bubble = wuxc::Border();
     p.bubble.Width(348);
-    p.bubble.Padding({10, 10, 10, 10});
-    p.bubble.CornerRadius({12, 12, 12, 12});
-    p.bubble.Background(GlassBrush(c));
-    p.bubble.BorderThickness({1, 1, 1, 1});
-    p.bubble.BorderBrush(Brush(Ink(c, 8)));
-    p.bubble.RequestedTheme(&c == &kLight ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
+    if (!c.dew) {
+        p.bubble.Padding({10, 10, 10, 10});
+        p.bubble.CornerRadius({12, 12, 12, 12});
+        p.bubble.Background(GlassBrush(c));
+        p.bubble.BorderThickness({1, 1, 1, 1});
+        p.bubble.BorderBrush(Brush(Ink(c, 8)));
+    }
+    p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
     auto frame = VStack(0);
     p.headHost = wuxc::Border();
     p.pageHost = wuxc::Border();
     frame.Children().Append(p.headHost);
     frame.Children().Append(p.pageHost);
-    p.bubble.Child(frame);
+    if (c.dew) {
+        p.headHost.Padding({8, 5, 8, 7});  // the head's words and controls 12 in from the glass's edge
+        // A page that scrolls is cut along the window's bottom corners, a module's curve there.
+        p.pageHost.CornerRadius({0, 0, kDewModule, kDewModule});
+        DewGlass(p.bubble, frame, c);
+    } else {
+        p.bubble.Child(frame);
+    }
 
     p.flyout = wuxc::Flyout();
-    p.flyout.FlyoutPresenterStyle(BarePresenter());
+    p.flyout.FlyoutPresenterStyle(BarePresenter(c.dew != nullptr));
     p.flyout.Content(p.bubble);
     p.flyout.ShouldConstrainToRootBounds(false);
     p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);

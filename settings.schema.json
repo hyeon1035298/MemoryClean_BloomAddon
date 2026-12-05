@@ -345,6 +345,20 @@
             "ja": "オフにすると、ウィンドウはぼかしなしでテーマ色で塗りつぶされます",
             "zh": "关闭后窗口无模糊效果，直接填充主题色"
           }
+        },
+        {
+          "key": "pill.uiStyle",
+          "type": "choice",
+          "default": "default",
+          "options": [
+            { "value": "default", "name": { "ko": "기본", "en": "Default" } },
+            { "value": "dew", "name": { "ko": "이슬", "en": "Dew" } }
+          ],
+          "name": { "ko": "스타일", "en": "Style" },
+          "about": {
+            "ko": "창의 모양. Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다",
+            "en": "The look of the window. When used as a Bloom add-on, it follows Bloom's style"
+          }
         }
       ]
     }

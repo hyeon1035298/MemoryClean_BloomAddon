@@ -48,9 +48,10 @@ Bloom's settings page for the add-on has the look and the refresh interval:
 |---|---|---|
 | `pill.theme` | `system` (the taskbar's theme) | `dark`, `light` |
 | `pill.glass` | `true` | `false` (an opaque window, no blur) |
+| `pill.uiStyle` | `default` | `dew` (the window in Bloom's Dew style) |
 | `widget.refreshSeconds` | `2` | 1 to 10 |
 
-Bloom sets the theme and glass to its own. Everything else (areas, automatic cleaning, exclusions, icon style) is in the add-on's own window and is kept in `%LOCALAPPDATA%\Bloom\addons\memory-clean\prefs.json`.
+Bloom sets the theme, glass and style to its own. Everything else (areas, automatic cleaning, exclusions, icon style) is in the add-on's own window and is kept in `%LOCALAPPDATA%\Bloom\addons\memory-clean\prefs.json`.
 
 ## Build from source
 
