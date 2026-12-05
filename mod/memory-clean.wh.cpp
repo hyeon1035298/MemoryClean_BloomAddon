@@ -2785,7 +2785,9 @@ void EachPopupWindow(F&& each) {
         reinterpret_cast<LPARAM>(static_cast<void*>(&each)));
 }
 
-// The flyout's own window: the popup window as large as its content.
+// The flyout's own window: the smallest of this thread's popup windows that can hold its
+// content. XAML can make the window larger than what it holds: explorer's leaves room for a
+// shadow, a little above the content, more beside it and most below.
 HWND PopupWindowOf(const wux::FrameworkElement& content) {
     double scale = 1;
     try {
@@ -2794,19 +2796,50 @@ HWND PopupWindowOf(const wux::FrameworkElement& content) {
     }
     LONG width = std::lround(content.ActualWidth() * scale), height = std::lround(content.ActualHeight() * scale);
     HWND found = nullptr;
+    LONG least = 0;
     EachPopupWindow([&](HWND window) {
         RECT r;
-        if (IsWindowVisible(window) && GetWindowRect(window, &r) && std::abs(r.right - r.left - width) <= 2 &&
-            std::abs(r.bottom - r.top - height) <= 2)
-            found = window;
+        if (!IsWindowVisible(window) || !GetWindowRect(window, &r) || r.right - r.left < width - 2 ||
+            r.bottom - r.top < height - 2)
+            return;
+        LONG area = (r.right - r.left) * (r.bottom - r.top);
+        if (found && area >= least) return;
+        found = window;
+        least = area;
     });
     return found;
+}
+
+// Whether `content` lies in the window at `r` on the screen, give or take a pixel of rounding,
+// and then how far in from the window's edges (`inset`). Its place on the screen is its place
+// in the taskbar's XAML root, which begins at the taskbar window's corner.
+bool LiesIn(const wux::FrameworkElement& content, HWND taskbar, const RECT& r, RECT& inset) {
+    RECT bar;
+    try {
+        auto root = content.XamlRoot();
+        if (!root || !GetWindowRect(taskbar, &bar)) return false;
+        double scale = root.RasterizationScale();
+        auto box = content.TransformToVisual(nullptr).TransformBounds(
+            {0, 0, float(content.ActualWidth()), float(content.ActualHeight())});
+        RECT b{bar.left + std::lround(box.X * scale), bar.top + std::lround(box.Y * scale),
+               bar.left + std::lround((box.X + box.Width) * scale),
+               bar.top + std::lround((box.Y + box.Height) * scale)};
+        if (b.left < r.left - 1 || b.top < r.top - 1 || b.right > r.right + 1 || b.bottom > r.bottom + 1) return false;
+        inset = {std::max(b.left - r.left, 0L), std::max(b.top - r.top, 0L), std::max(r.right - b.right, 0L),
+                 std::max(r.bottom - b.bottom, 0L)};
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void CALLBACK ShadeMoved(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 
 struct DewShade {
     HWND window = nullptr, popup = nullptr;  // the shadows' window, and the flyout's, which it follows
+    HWND taskbar = nullptr;                  // the flyout's, whose XAML root holds the bubble
+    wux::FrameworkElement bubble{nullptr};   // the bubble, until it is found in the flyout's window
+    RECT inset{};                            // then how far in from that window's edges it lies
     const DewInk* ink = nullptr;
     RECT drawn{};      // the flyout's window as the shadows were last laid around it
     double scale = 1;  // the flyout's pixels to a DIP
@@ -2824,10 +2857,10 @@ struct DewShade {
     DewShade& operator=(const DewShade&) = delete;
     ~DewShade() { Drop(); }
 
-    // Once the flyout holding `bubble` has opened.
-    void Show(const wux::FrameworkElement& bubble, const DewInk& of) {
+    // Once the flyout holding `content` has opened from `bar`.
+    void Show(const wux::FrameworkElement& content, HWND bar, const DewInk& of) {
         Drop();
-        popup = PopupWindowOf(bubble);
+        popup = PopupWindowOf(content);
         if (!popup) {
             Wh_Log(L"no flyout window to lay the shadows around");
             return;
@@ -2840,8 +2873,12 @@ struct DewShade {
             return;
         }
         ink = &of;
-        RECT r;
-        if (GetWindowRect(popup, &r) && bubble.ActualWidth() > 0) scale = (r.right - r.left) / bubble.ActualWidth();
+        bubble = content;
+        taskbar = bar;
+        try {
+            if (auto root = content.XamlRoot()) scale = root.RasterizationScale();
+        } catch (...) {
+        }
         moves = SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, nullptr, ShadeMoved,
                                 GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
         shownAt = GetTickCount64();
@@ -2866,7 +2903,12 @@ struct DewShade {
             return;
         }
         if (EqualRect(&r, &drawn)) return;
-        Draw(r);
+        // As it opens the window can stand apart from the bubble until XAML moves it there.
+        if (bubble) {
+            if (!LiesIn(bubble, taskbar, r, inset)) return;
+            bubble = nullptr;
+        }
+        Draw({r.left + inset.left, r.top + inset.top, r.right - inset.right, r.bottom - inset.bottom});
         drawn = r;
     }
 
@@ -2877,8 +2919,9 @@ struct DewShade {
         if (moves) UnhookWinEvent(moves);
         if (window) DestroyWindow(window);
         moves = nullptr;
-        window = popup = nullptr;
-        drawn = {};
+        window = popup = taskbar = nullptr;
+        bubble = nullptr;
+        inset = drawn = {};
         alpha = 0;
     }
 
@@ -2893,8 +2936,8 @@ private:
         if (done >= 1 && fade) fade.Stop();
     }
 
-    // Both shadows of a window at `r` on the screen, where the glass lies a DIP inside
-    // the dark line. A shadow is the glass's shape blurred: the wide one's corners are lost
+    // Both shadows of the bubble at `r` on the screen, whose glass lies a DIP inside
+    // its dark line. A shadow is the glass's shape blurred: the wide one's corners are lost
     // in its blur, so it is the box's two blurred edges multiplied; the short one keeps the
     // corners, as the blur of the distance to the rounded box.
     void Draw(const RECT& r) {
@@ -4433,7 +4476,7 @@ void TogglePanel(Widget& w) {
     p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
     Hold(p.flyoutHandlers, p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) {
         AllowHostBackdrop();
-        if (g_panel && g_panel->c->dew) g_panel->shade.Show(g_panel->bubble, *g_panel->c->dew);
+        if (g_panel && g_panel->c->dew) g_panel->shade.Show(g_panel->bubble, g_panel->taskbar, *g_panel->c->dew);
     }));
     // The shadows go as the window starts to: Closed comes only once it has faded out.
     Hold(p.flyoutHandlers, p.flyout.Closing(winrt::auto_revoke, [](auto&&, auto&&) {
