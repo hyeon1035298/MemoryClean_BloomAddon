@@ -112,6 +112,7 @@ the working sets of your own programs are trimmed.
 #include <windhawk_utils.h>
 
 #include "../common/memclean_protocol.h"
+#include "bloom_accent.h"
 
 namespace wf = winrt::Windows::Foundation;
 namespace wdj = winrt::Windows::Data::Json;
@@ -369,7 +370,7 @@ void SavePrefs() {
 // ============================================================================
 
 // Bloom's design tokens: zinc greys, one ink whose alpha makes every overlay, and the
-// accent picked in Bloom (ReadAccent), rose (dark #FF7A9E, light #E04E78) until it is read.
+// accent picked in Bloom (ReadAccent), Bloom's default rose until it is read.
 struct DewInk;
 struct Palette {
     uint32_t win, pop, btn, btnHover, fg, muted, faint, ok, warn, dangerText, dangerBtn, hilite, ink, accent;
@@ -378,10 +379,10 @@ struct Palette {
     const DewInk* dew = nullptr;  // what the Dew look adds; none in the default look
 };
 Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA, 0x99ECEDEE,
-                        0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, 0xFFFF7A9E,
+                        0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, bloom::kDefaultAccent.dark,
                         0xFFECEDEE, 0xFFF7B750, 0xFFE5484D, 0.75, 0.85};
 Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46, 0xFF52525B,
-                         0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, 0xFFE04E78,
+                         0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, bloom::kDefaultAccent.light,
                          0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.75, 0.9};
 constexpr double kWarnPercent = 80, kDangerPercent = 90;
 
@@ -417,10 +418,10 @@ DewInk kDewInkLight{0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8, 0x94FAFAFA, 
 // default window's glass), a raised control as btn, the quieter words a step stronger than
 // on the default window. The rest is the default's.
 Palette kDewDark{0xFF202025, 0xFF202025, 0x1FFFFFFF, 0x2BFFFFFF, 0xFFECEDEE, 0xFFCDCDD5, 0xFFBDBDC7,
-                 0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, 0xFFFF7A9E,
+                 0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, bloom::kDefaultAccent.dark,
                  0xFFECEDEE, 0xFFF7B750, 0xFFE5484D, 0.78, 0.9, &kDewInkDark};
 Palette kDewLight{0xFFF2F2F6, 0xFFF2F2F6, 0xD1FAFAFA, 0xF2FAFAFA, 0xFF11181C, 0xFF3F3F46, 0xFF4C4C55,
-                  0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, 0xFFE04E78,
+                  0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, bloom::kDefaultAccent.light,
                   0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.8, 0.92, &kDewInkLight};
 constexpr uint32_t kOnSel = 0xFFFAFAFA;  // words on the chosen fill
 constexpr double kDewWindow = 16, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewCapsuleMax = 36;
@@ -534,68 +535,9 @@ uint32_t SelectionShade(uint32_t accent, bool dark) {
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
 // "accentCustom" #RRGGBB, the light theme's colour) and does not hand it to add-ons, so
 // it is read from there, with Bloom's own pairs. Without Bloom's settings the Windows
-// accent is used.
+// accent is used. The pairs, their parsing and the settings path come from bloom_accent.h.
 
-struct AccentPair {
-    uint32_t dark, light;
-    bool operator==(const AccentPair&) const = default;
-};
-
-// HSL, as Bloom lifts a typed colour for the dark theme.
-void ToHsl(uint32_t argb, double& h, double& s, double& l) {
-    double r = BYTE(argb >> 16) / 255.0, g = BYTE(argb >> 8) / 255.0, b = BYTE(argb) / 255.0;
-    double hi = std::max({r, g, b}), lo = std::min({r, g, b}), d = hi - lo;
-    l = (hi + lo) / 2;
-    s = d == 0 ? 0 : d / (1 - std::fabs(2 * l - 1));
-    h = d == 0 ? 0 : hi == r ? 60 * std::fmod((g - b) / d + 6, 6) : hi == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
-}
-
-uint32_t FromHsl(double h, double s, double l) {
-    double c = (1 - std::fabs(2 * l - 1)) * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = l - c / 2;
-    double r = 0, g = 0, b = 0;
-    int k = int(h / 60) % 6;
-    if (k == 0) r = c, g = x;
-    else if (k == 1) r = x, g = c;
-    else if (k == 2) g = c, b = x;
-    else if (k == 3) g = x, b = c;
-    else if (k == 4) r = x, b = c;
-    else r = c, b = x;
-    auto byte = [&](double v) { return uint32_t(std::lround(std::clamp(v + m, 0.0, 1.0) * 255)); };
-    return 0xFF000000u | byte(r) << 16 | byte(g) << 8 | byte(b);
-}
-
-std::optional<AccentPair> BloomAccent(const std::wstring& key, const std::wstring& custom) {
-    struct Preset {
-        PCWSTR key;
-        AccentPair pair;
-    };
-    static constexpr Preset kPresets[] = {
-        {L"rose", {0xFFFF7A9E, 0xFFE04E78}},      {L"lavender", {0xFFB49CFF, 0xFF7B5BDB}},
-        {L"sky", {0xFF72B6FF, 0xFF2F72D6}},       {L"mint", {0xFF5ED3AE, 0xFF168F6C}},
-        {L"tangerine", {0xFFFF9B5E, 0xFFD9652A}}, {L"lemon", {0xFFEDC94F, 0xFFA87C00}},
-        {L"gray", {0xFFE4E4E4, 0xFF2E2E2E}},
-    };
-    if (key == L"custom") {
-        std::wstring t = custom;
-        if (!t.empty() && t[0] == L'#') t.erase(0, 1);
-        if (t.size() != 6 || t.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos) return std::nullopt;
-        uint32_t light = 0xFF000000u | uint32_t(wcstoul(t.c_str(), nullptr, 16));
-        double h, s, l;
-        ToHsl(light, h, s, l);
-        return AccentPair{FromHsl(h, s, std::max(l, std::min(0.86, l + 0.18))), light};
-    }
-    for (auto& p : kPresets)
-        if (key == p.key) return p.pair;
-    return std::nullopt;
-}
-
-// The shell is asked for the folder once (it does not move while explorer runs); an answer
-// that failed is not kept. Taskbar thread.
-std::wstring BloomSettingsPath() {
-    static std::wstring roaming;
-    if (roaming.empty()) roaming = KnownFolder(FOLDERID_RoamingAppData);
-    return roaming + L"\\Bloom\\settings.json";
-}
+using bloom::AccentPair;
 
 std::optional<AccentPair> AskWindowsAccent() {
     try {
@@ -644,14 +586,14 @@ AccentPair WindowsAccent() {
     known = AskWindowsAccent();
     seen = stamp;
     askedAt = now;
-    return known.value_or(AccentPair{0xFFFF7A9E, 0xFFE04E78});
+    return known.value_or(bloom::kDefaultAccent);
 }
 
 AccentPair ReadAccent() {
-    if (auto o = ParseObject(ReadText(BloomSettingsPath(), 4 * 1024 * 1024))) {
-        auto key = std::wstring(o->GetNamedString(L"accent", L"rose"));
-        auto custom = std::wstring(o->GetNamedString(L"accentCustom", L""));
-        return BloomAccent(key, custom).value_or(AccentPair{0xFFFF7A9E, 0xFFE04E78});
+    if (auto o = ParseObject(ReadText(bloom::SettingsPath(), 4 * 1024 * 1024))) {
+        auto key = std::wstring(o->GetNamedString(bloom::kSettingsAccent, bloom::kAccentPresets[0].key));
+        auto custom = std::wstring(o->GetNamedString(bloom::kSettingsAccentCustom, L""));
+        return bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
     }
     return WindowsAccent();
 }
@@ -673,7 +615,7 @@ FILETIME g_bloomSettingsTime{};
 bool RefreshAccent() {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     FILETIME t{};
-    if (GetFileAttributesExW(BloomSettingsPath().c_str(), GetFileExInfoStandard, &data)) t = data.ftLastWriteTime;
+    if (GetFileAttributesExW(bloom::SettingsPath().c_str(), GetFileExInfoStandard, &data)) t = data.ftLastWriteTime;
     bool there = t.dwLowDateTime || t.dwHighDateTime;
     if (there && !CompareFileTime(&t, &g_bloomSettingsTime)) return false;
     g_bloomSettingsTime = t;
