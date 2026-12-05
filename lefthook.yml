@@ -1,0 +1,32 @@
+# Git hooks for this repository, run by lefthook (https://lefthook.dev).
+# One-time setup in a clone: lefthook install
+
+pre-commit:
+  commands:
+    format-staged-cpp:
+      # Formats only the lines this commit changes (.clang-format), so untouched code keeps its layout,
+      # then stages the result. The generated accent header is left as make-accent.py writes it.
+      glob: "*.{cpp,h,hpp}"
+      exclude:
+        - "common/bloom_accent.h"
+      # git clang-format exits 1 when it reformatted something; only 2 and above are errors.
+      run: git clang-format --staged --quiet -- {staged_files}; test $? -le 1
+      stage_fixed: true
+    check-accent:
+      # Bloom's accent colours come from PillTaskbar's common/bloom_accent.h: a commit may not add new
+      # copies of them. The check lives in PillTaskbar (this repo or a sibling clone); without it, skipped.
+      glob: "*.{cpp,h,hpp,c}"
+      run: |
+        for d in . ../PillTaskbar_BloomAddon ../PillTaskbar; do
+          if [ -f "$d/tools/check-accent.py" ]; then exec python -I "$d/tools/check-accent.py" {staged_files}; fi
+        done
+
+pre-push:
+  commands:
+    local-push-checks:
+      # Machine-local checks (OK gate for agent pushes, public data check), when this clone names
+      # their folder in git config publiccheck.hooksdir. They read the same ref lines as this hook.
+      use_stdin: true
+      run: |
+        dir=$(git config --get publiccheck.hooksdir)
+        if [ -n "$dir" ] && [ -f "$dir/pre-push" ]; then sh "$dir/pre-push" {1} {2}; fi
