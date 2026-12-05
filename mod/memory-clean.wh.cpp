@@ -407,13 +407,14 @@ struct DewInk {
     // The chosen fill under words (SelectionShade of the accent), the light along its top, the shade along its bottom.
     uint32_t sel, selTop, selLow;
     uint32_t castWide, castFoot;  // the window's shadows: the wide one under it, the short one at its foot
+    uint32_t knobOn;              // the knob of a switch that is on (KnobOn)
 };
 DewInk kDewInkDark{0x8C040408, 0x3DFFFFFF, 0x12FFFFFF, 0x0AFFFFFF, 0x12FFFFFF, 0x1CFFFFFF, 0,
                    0x12FFFFFF, 0x30FFFFFF, 0x3D040408, 0x2E040408, 0x2BFFFFFF, 0x33FFFFFF, 0xFFF4F4F5,
-                   0x4D040408, 0x12FFFFFF, 0xFFCB3967, 0x2EFFFFFF, 0x1F040408, 0x80060414, 0x4D060414};
+                   0x4D040408, 0x12FFFFFF, 0xFFCB3967, 0x2EFFFFFF, 0x1F040408, 0x80060414, 0x4D060414, 0xFFF4F4F5};
 DewInk kDewInkLight{0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8, 0x94FAFAFA, 0xE6FAFAFA, 0x2E040408,
                     0x11111111, 0xFFFAFAFA, 0x17040408, 0x2E040408, 0x1C111111, 0x26111111, 0xFFFAFAFA,
-                    0x4D040408, 0x0F111111, 0xFFCB3967, 0x33FAFAFA, 0x1A040408, 0x38281C3C, 0x1F281C3C};
+                    0x4D040408, 0x0F111111, 0xFFCB3967, 0x33FAFAFA, 0x1A040408, 0x3828183C, 0x1F28183C, 0xFFFAFAFA};
 // The palettes of the Dew look: the frost as win and pop (a little less see-through than the
 // default window's glass), a raised control as btn, the quieter words a step stronger than
 // on the default window. The rest is the default's.
@@ -424,6 +425,7 @@ Palette kDewLight{0xFFF2F2F6, 0xFFF2F2F6, 0xD1FAFAFA, 0xF2FAFAFA, 0xFF11181C, 0x
                   0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, bloom::kDefaultAccent.light,
                   0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.8, 0.92, &kDewInkLight};
 constexpr uint32_t kOnSel = 0xFFFAFAFA;  // words on the chosen fill
+constexpr uint32_t kDeepInk = 0xFF18181B;  // the dark ink drawn on a pale accent
 constexpr double kDewWindow = 16, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewCapsuleMax = 36;
 // The window's shadows, as Bloom's own Dew windows cast theirs: how far down each lies and
 // how far it fades out from there (twice a Gaussian's deviation).
@@ -431,6 +433,10 @@ struct DewCast {
     double down, blur;
 };
 constexpr DewCast kDewWide{28, 70}, kDewFoot{2, 8};
+// How far the shadows' window reaches past the glass, in the wide one's blurs. At one blur the
+// wide shadow still darkens white by about 3 levels, a straight cut that shows; here it is
+// under half a level.
+constexpr double kDewReach = 1.35;
 
 // OKLCH: lightness 0 to 1, chroma, hue in degrees. A colour darkened here keeps the hue it
 // is seen as.
@@ -531,6 +537,21 @@ uint32_t SelectionShade(uint32_t accent, bool dark) {
     return best;
 }
 
+// What is drawn on the accent itself, as Bloom's own ink on it: the theme's own ink, or the
+// other one where a pale or deep accent leaves it under 3:1 and the other reads better.
+uint32_t OnAccent(uint32_t accent, bool dark) {
+    uint32_t ink = dark ? kDeepInk : kOnSel, other = dark ? kOnSel : kDeepInk;
+    double own = Contrast(ink, accent);
+    return own >= 3 || own >= Contrast(other, accent) ? ink : other;
+}
+
+// The knob of a switch that is on: the light knob, or where the accent is too close to it to
+// show it (gray, a pale colour of one's own: under kSelStandOut) the ink drawn on the accent,
+// as Bloom's own switch does.
+uint32_t KnobOn(const DewInk& d, uint32_t accent, bool dark) {
+    return Contrast(d.knob, accent) >= kSelStandOut ? d.knob : OnAccent(accent, dark);
+}
+
 // ---- the accent ---------------------------------------------------------------
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
 // "accentCustom" #RRGGBB, the light theme's colour) and does not hand it to add-ons, so
@@ -606,6 +627,8 @@ bool ApplyAccent(const AccentPair& a) {
     kLight.accent = kDewLight.accent = a.light;
     kDewInkDark.sel = SelectionShade(a.light, true);
     kDewInkLight.sel = SelectionShade(a.light, false);
+    kDewInkDark.knobOn = KnobOn(kDewInkDark, a.dark, true);
+    kDewInkLight.knobOn = KnobOn(kDewInkLight, a.light, false);
     return true;
 }
 
@@ -2432,7 +2455,8 @@ wuxc::Border MakeKey(const std::wstring& label, bool on, std::function<void(bool
 // ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
 
 // The Dew look's switch: a 38 x 22 capsule, the accent while on, and a round knob that
-// crosses it over its own shade.
+// crosses it over its own shade. On an accent too close to the knob, the knob takes the
+// accent's ink (knobOn).
 wuxc::Border DewSwitch(bool on, std::function<void(bool)> changed) {
     const Palette& c = *g_c;
     auto track = Box(11, 0);
@@ -2446,7 +2470,6 @@ wuxc::Border DewSwitch(bool on, std::function<void(bool)> changed) {
         canvas.Children().Append(*e);
     }
     shade.Fill(Brush(c.dew->knobShade));
-    knob.Fill(Brush(c.dew->knob));
     wuxc::Canvas::SetTop(shade, 3);
     wuxc::Canvas::SetTop(knob, 2);
     track.Child(canvas);
@@ -2454,6 +2477,7 @@ wuxc::Border DewSwitch(bool on, std::function<void(bool)> changed) {
     auto paint = [track, shade, knob, state, cp = &c] {
         bool v = *state;
         track.Background(Brush(v ? cp->accent : cp->dew->off));
+        knob.Fill(Brush(v ? cp->dew->knobOn : cp->dew->knob));
         for (auto& e : {shade, knob}) wuxc::Canvas::SetLeft(e, v ? 18 : 2);
     };
     paint();
@@ -2875,10 +2899,11 @@ private:
     // corners, as the blur of the distance to the rounded box.
     void Draw(const RECT& r) {
         LONG width = r.right - r.left, height = r.bottom - r.top;
-        // Their reach on each side: as far as the wide one fades, and no further than the
+        // Their reach on each side: kDewReach of the wide one's blur, and no further than the
         // monitor's edge, so they do not lie on the next monitor.
-        RECT room{std::lround(kDewWide.blur * scale), std::lround((kDewWide.blur - kDewWide.down) * scale),
-                  std::lround(kDewWide.blur * scale), std::lround((kDewWide.blur + kDewWide.down) * scale)};
+        double reach = kDewWide.blur * kDewReach;
+        RECT room{std::lround(reach * scale), std::lround((reach - kDewWide.down) * scale), std::lround(reach * scale),
+                  std::lround((reach + kDewWide.down) * scale)};
         MONITORINFO mi{sizeof(mi)};
         if (GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mi)) {
             room.left = std::clamp(r.left - mi.rcMonitor.left, 0L, room.left);
@@ -4109,21 +4134,29 @@ wux::UIElement BuildPicker() {
 
 // ---- the frame ---------------------------------------------------------------------
 
-// The top line: [clean | programs] and the gear, or a way back and the page's name.
+// The top line: [clean | programs] and the gear, or a way back and the page's name. In the
+// Dew look the add-on's name leads it, then the tabs at their own width, then the gear.
 wux::UIElement BuildHead(Page page) {
     const Palette& c = *g_panel->c;
     if (page == Page::kClean || page == Page::kPrograms) {
-        auto row = Columns({-1, 0}, 6);
-        auto tabs = MakeSegment({T(L"정리", L"Clean"), T(L"프로그램", L"Programs")}, true, 28,
+        bool dew = c.dew != nullptr;
+        auto row = dew ? Columns({-1, 0, 0}, 8) : Columns({-1, 0}, 6);
+        int column = 0;
+        if (dew) {
+            row.Margin({4, 1, 0, 3});  // with the head's padding: in line with the modules' words, 6 over, 10 under
+            row.Children().Append(Text(T(L"메모리 정리", L"Memory Clean"), 13, c.fg, 600));
+            column = 1;
+        }
+        auto tabs = MakeSegment({T(L"정리", L"Clean"), T(L"프로그램", L"Programs")}, !dew, dew ? 24 : 28,
                                 page == Page::kPrograms ? 1 : 0, [](int i) {
                                     Page target = i ? Page::kPrograms : Page::kClean;
                                     if (g_panel && g_panel->page != target) ShowPage(target);
                                 });
-        row.Children().Append(tabs.root);
+        row.Children().Append(InColumn(tabs.root, column));
         auto gear = MakeButton(Kind::kGhost, kGlyphSettings, L"", false, [] { ShowPage(Page::kSettings); });
         wux::Automation::AutomationProperties::SetName(gear.root, T(L"정리 설정", L"Cleaner Settings"));
         gear.root.VerticalAlignment(wux::VerticalAlignment::Center);
-        row.Children().Append(InColumn(gear.root, 1));
+        row.Children().Append(InColumn(gear.root, column + 1));
         return row;
     }
     auto row = Columns({0, -1}, 6);
