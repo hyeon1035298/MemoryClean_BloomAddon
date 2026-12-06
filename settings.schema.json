@@ -351,13 +351,15 @@
           "type": "choice",
           "default": "default",
           "options": [
-            { "value": "default", "name": { "ko": "기본", "en": "Default" } },
-            { "value": "dew", "name": { "ko": "이슬", "en": "Dew" } }
+            { "value": "default", "name": { "ko": "기본", "en": "Default", "ja": "デフォルト", "zh": "默认" } },
+            { "value": "dew", "name": { "ko": "이슬", "en": "Dew", "ja": "朝露", "zh": "晨露" } }
           ],
-          "name": { "ko": "스타일", "en": "Style" },
+          "name": { "ko": "스타일", "en": "Style", "ja": "スタイル", "zh": "风格" },
           "about": {
             "ko": "창의 모양. Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다",
-            "en": "The look of the window. When used as a Bloom add-on, it follows Bloom's style"
+            "en": "The look of the window. When used as a Bloom add-on, it follows Bloom's style",
+            "ja": "ウィンドウの見た目。Bloomアドオンとして使う場合は、Bloomのスタイルに従います",
+            "zh": "窗口外观。作为 Bloom 插件使用时，跟随 Bloom 的风格"
           }
         }
       ]
