@@ -7,3 +7,5 @@ AllowShortFunctionsOnASingleLine: Inline
 AllowShortIfStatementsOnASingleLine: WithoutElse
 AllowShortLoopsOnASingleLine: true
 SortIncludes: Never
+# Windhawk reads its mod header one comment line per key (// @compilerOptions and so on), so never wrap those lines.
+CommentPragmas: '^ @'
