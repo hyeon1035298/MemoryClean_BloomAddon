@@ -6,7 +6,7 @@
 // @author          Hyeon
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -ldwmapi -ldwrite -lgdi32 -lntdll -lole32 -loleaut32 -lpsapi -lruntimeobject -lshell32 -lshlwapi -ltaskschd -luuid -lversion
+// @compilerOptions -lcomctl32 -ldwmapi -ldwrite -lgdi32 -lntdll -lole32 -loleaut32 -lpsapi -lruntimeobject -lshell32 -lshlwapi -ltaskschd -luuid -lversion -lbcrypt
 // ==/WindhawkMod==
 
 // SPDX-License-Identifier: GPL-3.0-only
@@ -62,6 +62,8 @@ the working sets of your own programs are trimmed.
 
 #include <windows.h>
 
+#include <bcrypt.h>
+
 #include <dwmapi.h>
 #include <dwrite.h>
 #include <psapi.h>
@@ -85,7 +87,6 @@ the working sets of your own programs are trimmed.
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -114,6 +115,7 @@ the working sets of your own programs are trimmed.
 
 #include <windhawk_utils.h>
 
+#include "../build/gen/helper_sha256.h"  // written by build.sh from the helper it built
 #include "../common/memclean_protocol.h"
 #include "bloom_accent.h"
 #include "dew_shade.h"
@@ -1111,19 +1113,50 @@ bool Post(std::function<void()> work) {
     return queued;
 }
 
-// A worker thread the unload waits for.
+// A reference to this DLL for a thread of its own, which the thread lets go of with
+// FreeLibraryAndExitThread as its last step. The unload waits for such a thread only so
+// long; one it stops waiting for (held in a UAC prompt, say) still has its code to come
+// back to. Null when Windows gave none.
+HMODULE HoldSelf() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&HoldSelf, &self);
+    return self;
+}
+
+struct WorkerJob {
+    HMODULE self;
+    std::function<void()> work;
+};
+
+DWORD WINAPI WorkerMain(void* param) {
+    auto* job = static_cast<WorkerJob*>(param);
+    HMODULE self = job->self;
+    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    try {
+        job->work();
+    } catch (...) {
+        Wh_Log(L"worker failed");
+    }
+    delete job;  // what the work holds goes while the unload still waits
+    if (SUCCEEDED(co)) CoUninitialize();
+    g_pending--;
+    if (self) FreeLibraryAndExitThread(self, 0);
+    return 0;
+}
+
+// A worker thread the unload waits for. A plain Windows thread rather than std::thread,
+// whose start code around the work would still run in this DLL after the reference goes.
 void Worker(std::function<void()> work) {
     g_pending++;
-    std::thread([work = std::move(work)] {
-        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        try {
-            work();
-        } catch (...) {
-            Wh_Log(L"worker failed");
-        }
-        if (SUCCEEDED(co)) CoUninitialize();
-        g_pending--;
-    }).detach();
+    auto* job = new WorkerJob{HoldSelf(), std::move(work)};
+    if (HANDLE thread = CreateThread(nullptr, 0, WorkerMain, job, 0, nullptr)) {
+        CloseHandle(thread);
+        return;
+    }
+    Wh_Log(L"worker not started: %u", GetLastError());
+    if (job->self) FreeLibrary(job->self);
+    delete job;
+    g_pending--;
 }
 
 // ============================================================================
@@ -1414,20 +1447,61 @@ HelperResult AskHelper(const std::wstring& arg, const std::wstring& id, HWND own
     return result;
 }
 
+// The add-on's folder is the user's to write, so any program of theirs could put a file of
+// its own there for the UAC prompt to run elevated and the install to keep. The bundled
+// helper therefore runs only when its SHA-256 is the one build.sh took of the helper it
+// built. The file is opened without write or delete sharing and stays open until the
+// helper has started, so it cannot be swapped after the check. Null when it is not that
+// file.
+HANDLE OpenBundledHelper(const std::wstring& exe) {
+    HANDLE file = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    UCHAR digest[32];
+    bool hashed = BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+                  BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
+    std::vector<BYTE> buffer(64 * 1024);
+    for (DWORD got = 0; hashed;) {
+        if (!ReadFile(file, buffer.data(), DWORD(buffer.size()), &got, nullptr)) hashed = false;
+        if (!hashed || !got) break;  // !got: the end of the file
+        hashed = BCRYPT_SUCCESS(BCryptHashData(hash, buffer.data(), got, 0));
+    }
+    hashed = hashed && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0));
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    char hex[65] = {};
+    for (int i = 0; hashed && i < 32; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    if (!hashed || strcmp(hex, kHelperSha256) != 0) {
+        Wh_Log(L"%s is not the helper this add-on was built with", exe.c_str());
+        CloseHandle(file);
+        return nullptr;
+    }
+    return file;
+}
+
 // Worker thread: the bundled helper with "--install" or "--uninstall", elevated (one UAC prompt).
 bool RunElevated(PCWSTR verbArg) {
     std::wstring exe = ModuleDir() + L"\\" + kHelperExe;
+    HANDLE held = OpenBundledHelper(exe);
+    if (!held) return false;
     SHELLEXECUTEINFOW info{sizeof(info)};
     info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     info.lpVerb = L"runas";
     info.lpFile = exe.c_str();
     info.lpParameters = verbArg;
     info.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&info) || !info.hProcess) {
-        Wh_Log(L"helper %s not started: %u", verbArg, GetLastError());
+    bool started = ShellExecuteExW(&info) && info.hProcess;
+    DWORD error = GetLastError();
+    CloseHandle(held);
+    if (!started) {
+        Wh_Log(L"helper %s not started: %u", verbArg, error);
         return false;
     }
-    WaitForSingleObject(info.hProcess, 120000);
+    // Gives up on an unload: the installer goes on by itself, and its result is looked
+    // for again the next time the add-on starts.
+    WaitOrUnload(info.hProcess, 120000);
     DWORD code = 1;
     GetExitCodeProcess(info.hProcess, &code);
     CloseHandle(info.hProcess);
@@ -4385,7 +4459,7 @@ void PostPrefsCheck() {
     if (!posted) g_prefsPosted = false;
 }
 
-DWORD WINAPI WatchMain(void*) {
+DWORD WINAPI WatchMain(void* self) {
     const std::wstring dir = DataDir();
     HANDLE change = INVALID_HANDLE_VALUE;
     while (!g_unloading) {
@@ -4427,6 +4501,7 @@ DWORD WINAPI WatchMain(void*) {
         PostPrefsCheck();
     }
     if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
+    if (self) FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
     return 0;
 }
 
@@ -4434,8 +4509,11 @@ DWORD WINAPI WatchMain(void*) {
 // could not be told to end, so nothing watches then and the file is looked at each second.
 void StartWatch() {
     if (g_watchThread || !g_unloadEvent) return;
-    g_watchThread = CreateThread(nullptr, 0, WatchMain, nullptr, 0, nullptr);
-    if (!g_watchThread) Wh_Log(L"prefs.json not watched: %u", GetLastError());
+    HMODULE self = HoldSelf();  // as a worker's: StopWatch waits for the thread only so long
+    g_watchThread = CreateThread(nullptr, 0, WatchMain, self, 0, nullptr);
+    if (g_watchThread) return;
+    Wh_Log(L"prefs.json not watched: %u", GetLastError());
+    if (self) FreeLibrary(self);
 }
 
 // Before the mod's code goes, after g_unloadEvent is set: the thread only ever waits, so it

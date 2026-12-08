@@ -31,23 +31,29 @@ build_helper() {
         "$here/helper/helper.cpp" -o "$out/MemoryCleanHelper.exe" \
         -lole32 -loleaut32 -luuid -ltaskschd -ladvapi32 -lpsapi -lshell32 -luser32 -lntdll
     echo "built $out/MemoryCleanHelper.exe"
+    # The mod runs the bundled helper elevated only when it has this SHA-256.
+    mkdir -p "$here/build/gen"
+    hash="$(sha256sum "$out/MemoryCleanHelper.exe" | cut -d' ' -f1)"
+    printf '// Written by build.sh: the SHA-256 of the MemoryCleanHelper.exe built with this mod.\n#pragma once\nconstexpr char kHelperSha256[] = "%s";\n' \
+        "$hash" > "$here/build/gen/helper_sha256.h"
 }
 
 targets=("$@")
 [[ ${#targets[@]} -eq 0 ]] && targets=(all)
 pill=()
+helper=0
 for t in "${targets[@]}"; do
     case "$t" in
-        helper) ;;
+        helper) helper=1 ;;
+        all|mod) helper=1; pill+=("$t") ;;
         *) pill+=("$t") ;;
     esac
 done
+# The helper comes first: the mod is built with its hash.
+if [[ "$helper" == 1 ]]; then build_helper; fi
 if [[ ${#pill[@]} -gt 0 ]]; then
     ADDON_CONF="$here/addon.conf" OUT_DIR="$out" bash "$PILL_ROOT/tools/build-addon.sh" "${pill[@]}"
 fi
-for t in "${targets[@]}"; do
-    if [[ "$t" == all || "$t" == helper ]]; then build_helper; fi
-done
 # The settings page Bloom draws: this folder's hand-written schema, listed in addon.json.
 if [[ -f "$out/addon.json" ]]; then
     cp "$here/settings.schema.json" "$out/settings.schema.json"
