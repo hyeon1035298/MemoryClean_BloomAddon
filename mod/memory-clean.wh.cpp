@@ -4364,6 +4364,12 @@ void TogglePanel(Widget& w) {
 
 void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     g_cleaning = false;
+    // prefs.json is written whole: what another writer (Bloom's settings page) put there and
+    // the watch has not read yet is read first, or this write would put the older values back.
+    // CheckPrefsChanged then finds nothing new, so what it would draw is drawn here.
+    uint64_t stamp = PrefsStamp();
+    bool changed = stamp && stamp != g_prefsStamp;
+    if (changed) LoadPrefs();
     g_prefs.lastCleanAt = NowFiletime();
     g_prefs.lastFreed = freed;
     SavePrefs();
@@ -4371,6 +4377,7 @@ void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     (void)ok;
     g_mem = ReadMem();
     RefreshClean();
+    if (changed) OnShowChanged();
 }
 
 void OnKilled(const std::wstring& key,
