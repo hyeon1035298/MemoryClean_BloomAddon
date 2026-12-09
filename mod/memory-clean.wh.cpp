@@ -2912,6 +2912,8 @@ void CALLBACK ShadeMoved(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, D
     if (object == OBJID_WINDOW && g_panel && window == g_panel->shade.popup) g_panel->shade.Follow();
 }
 uint64_t g_panelClosedAt = 0;
+// The last program ending's result, shown on the programs page until the window closes. One
+// that comes in while it is closed (a UAC prompt takes the focus) shows the next time it opens.
 std::wstring g_toastText;
 
 void ShowPage(Page page);
@@ -4115,6 +4117,7 @@ void ClosePanel() {
     if (!g_panel) return;
     auto panel = std::move(g_panel);
     g_panelClosedAt = GetTickCount64();
+    g_toastText.clear();
     HoldTaskbar(nullptr);
     ReleaseHandlers();
     DropIconJobs();
@@ -4328,6 +4331,7 @@ void TogglePanel(Widget& w) {
             auto old = std::make_shared<std::unique_ptr<PanelState>>(std::move(g_panel));
             if (!Post([old] { old->reset(); })) old->reset();
             g_panelClosedAt = GetTickCount64();
+            g_toastText.clear();
             HoldTaskbar(nullptr);
             ReleaseHandlers();
             DropIconJobs();
