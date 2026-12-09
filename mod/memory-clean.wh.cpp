@@ -2891,6 +2891,7 @@ struct PanelState {
     std::vector<BYTE> buffer;
     std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> lastCpu;  // pid -> (created, cpu time)
     uint64_t lastCpuAt = 0;
+    std::unordered_map<std::wstring, double> tickCpu;  // key -> CPU % at the last tick, -1 when not known yet
     std::unordered_map<std::wstring, std::pair<std::wstring, std::wstring>> known;  // key -> (path, name)
     std::unordered_map<uint64_t, bool> admin;  // (pid ^ created) -> needs admin
     bloom::DewShade shade;                     // the Dew look's shadows, while the flyout is open
@@ -2906,7 +2907,7 @@ std::wstring g_toastText;
 
 void ShowPage(Page page);
 void RefreshClean();
-void RefreshPrograms();
+void RefreshPrograms(bool tick = false);
 void DropIconJobs();
 
 std::wstring BaseName(const std::wstring& file) {
@@ -3579,7 +3580,10 @@ void LoadIcon(Row& r) {
     }
 }
 
-void RefreshPrograms() {
+// `tick`: the timer's refresh or a page just built, which measure the CPU anew. The others (a
+// letter typed in the search field, the sort, a program ended) show the last tick's figures:
+// measured over the moment since it, they would jump between 0 and much more.
+void RefreshPrograms(bool tick) {
     if (!g_panel || g_panel->page != Page::kPrograms || !g_panel->list) return;
     auto& p = *g_panel;
     const Palette& c = *p.c;
@@ -3614,20 +3618,26 @@ void RefreshPrograms() {
         g.file = proc.name;
         g.targets.push_back({proc.pid, proc.created, proc.privateWs});
         g.mem += proc.privateWs;
-        nowCpu[proc.pid] = {proc.created, proc.cpu};
-        auto last = p.lastCpu.find(proc.pid);
-        if (elapsed > 0 && last != p.lastCpu.end() && last->second.first == proc.created)
-            g.cpu += 100.0 * double(proc.cpu - last->second.second) / (elapsed * cores);
-        else if (!(elapsed > 0 && last == p.lastCpu.end()))  // a new process shows its share next time
-            g.cpuKnown = false;
+        if (tick) {
+            nowCpu[proc.pid] = {proc.created, proc.cpu};
+            auto last = p.lastCpu.find(proc.pid);
+            if (elapsed > 0 && last != p.lastCpu.end() && last->second.first == proc.created)
+                g.cpu += 100.0 * double(proc.cpu - last->second.second) / (elapsed * cores);
+            else if (!(elapsed > 0 && last == p.lastCpu.end()))  // a new process shows its share next time
+                g.cpuKnown = false;
+        }
         g.hung |= hung.contains(proc.pid);
         uint64_t adminKey = (uint64_t(proc.pid) << 32) ^ proc.created;
         auto known = p.admin.find(adminKey);
         if (known == p.admin.end()) known = p.admin.emplace(adminKey, NeedsAdmin(proc.pid)).first;
         g.admin |= known->second;
     }
-    p.lastCpu = std::move(nowCpu);
-    p.lastCpuAt = now;
+    if (tick) {
+        p.lastCpu = std::move(nowCpu);
+        p.lastCpuAt = now;
+        p.tickCpu.clear();
+        for (auto& [key, g] : groups) p.tickCpu[key] = elapsed > 0 && g.cpuKnown ? g.cpu : -1;
+    }
 
     // The programs the filter lets through, with what they are sorted by, in the groups'
     // order (by key). No row is made yet: only the ones the list has room for get one.
@@ -3647,7 +3657,8 @@ void RefreshPrograms() {
                                                                                     : known->second.second;
         if (!p.filter.empty() && Lower(name).find(p.filter) == std::wstring::npos && key.find(p.filter) == std::wstring::npos)
             continue;
-        items.push_back({&key, &g, std::move(name), g.mem, elapsed > 0 && g.cpuKnown ? g.cpu : -1, items.size()});
+        auto cpu = p.tickCpu.find(key);  // a program started since the last tick shows "—" until the next
+        items.push_back({&key, &g, std::move(name), g.mem, cpu == p.tickCpu.end() ? -1 : cpu->second, items.size()});
     }
     // Rows of programs that ended, or that the filter no longer lets through, go. A row
     // that only fell off the end of the list stays as it is, for when it comes back.
@@ -4059,7 +4070,7 @@ void ShowPage(Page page) {
     p.headHost.Child(BuildHead(page));
     p.pageHost.Child(content);
     RefreshClean();
-    RefreshPrograms();
+    RefreshPrograms(true);
 }
 
 // A popup window draws the desktop behind it only once DWM lets it.
@@ -4390,7 +4401,7 @@ void Tick() {
     if (g_panel) {
         g_panel->shade.Follow();
         RefreshClean();
-        RefreshPrograms();
+        RefreshPrograms(true);
     }
     // Automatic cleaning, never twice within 30 s; never the lists that can stall.
     uint64_t now = GetTickCount64();
