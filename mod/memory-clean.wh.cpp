@@ -356,8 +356,9 @@ void LoadPrefs() {
     }
     // A clean that ended while the file could not be read was not written (OnCleaned). Only
     // this mod writes the two values, so newer ones in memory are its own: kept, and written
-    // now that the file has been read.
-    bool carried = g_prefs.lastCleanAt > p.lastCleanAt;
+    // now that the file has been read. Compared as the file holds them, a double: the time
+    // read back is not exactly the one kept in memory.
+    bool carried = double(g_prefs.lastCleanAt) > double(p.lastCleanAt);
     if (carried) {
         p.lastCleanAt = g_prefs.lastCleanAt;
         p.lastFreed = g_prefs.lastFreed;
