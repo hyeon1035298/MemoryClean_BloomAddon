@@ -4372,7 +4372,9 @@ void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     if (changed) LoadPrefs();
     g_prefs.lastCleanAt = NowFiletime();
     g_prefs.lastFreed = freed;
-    SavePrefs();
+    // Not while a read is owed (the file is there but could not be read just now): what is in
+    // memory would go over settings not read yet. The two values then last until that read.
+    if (g_prefsStamp || !PrefsStamp()) SavePrefs();
     (void)helperUsed;
     (void)ok;
     g_mem = ReadMem();
