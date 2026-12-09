@@ -1515,7 +1515,13 @@ bool RunElevated(PCWSTR verbArg) {
 
 std::atomic<bool> g_cleaning;
 void OnCleaned(uint64_t freed, bool helperUsed, bool ok);  // taskbar thread
-void OnKilled(const std::wstring& name, int killed, int left, int blocked, uint64_t freed, bool cancelled);
+void OnKilled(const std::wstring& key,
+              const std::wstring& name,
+              int killed,
+              int left,
+              int blocked,
+              uint64_t freed,
+              bool cancelled);
 
 // Without the helper: the working sets of this user's programs this process may trim.
 void TrimOwnWorkingSets(const std::vector<std::wstring>& exclude) {
@@ -1560,9 +1566,10 @@ struct KillTarget {
 // "Close first": the windows get WM_CLOSE, then what is still running after 3 s ends,
 // unless it shows a window of its own on top (a "save changes?" question).
 // owner: the window a UAC prompt belongs to, the taskbar the add-on's window opened from.
-void StartKill(const std::wstring& name, std::vector<KillTarget> targets, HWND owner) {
+// key: the row's, which the result frees again (its name can change while this runs).
+void StartKill(const std::wstring& key, const std::wstring& name, std::vector<KillTarget> targets, HWND owner) {
     bool helper = g_helper == HelperState::kReady;
-    Worker([name, targets, helper, owner] {
+    Worker([key, name, targets, helper, owner] {
         struct Open {
             KillTarget t;
             HANDLE h;
@@ -1635,7 +1642,9 @@ void StartKill(const std::wstring& name, std::vector<KillTarget> targets, HWND o
             if (WaitForSingleObject(o.h, 0) != WAIT_OBJECT_0) left++;
             CloseHandle(o.h);
         }
-        Post([name, killed, left, blocked, freed, cancelled] { OnKilled(name, killed, left, blocked, freed, cancelled); });
+        Post([key, name, killed, left, blocked, freed, cancelled] {
+            OnKilled(key, name, killed, left, blocked, freed, cancelled);
+        });
     });
 }
 
@@ -3321,7 +3330,7 @@ std::unique_ptr<Row> BuildRow(const std::wstring& key, const std::wstring& name)
         row->confirm = false;
         row->busy = true;
         PaintRow(*row);
-        StartKill(row->name, row->targets, g_panel->taskbar);
+        StartKill(key, row->name, row->targets, g_panel->taskbar);
     });
     r->yesText = yes.label;
     buttons.Children().Append(no.root);
@@ -4349,7 +4358,13 @@ void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     RefreshClean();
 }
 
-void OnKilled(const std::wstring& name, int killed, int left, int blocked, uint64_t freed, bool cancelled) {
+void OnKilled(const std::wstring& key,
+              const std::wstring& name,
+              int killed,
+              int left,
+              int blocked,
+              uint64_t freed,
+              bool cancelled) {
     if (blocked)
         g_toastText = Format(T(L"%s: 저장 확인 창이 떠 있어 닫지 않았습니다", L"%s: Left open because a save prompt is showing"),
                              name.c_str());
@@ -4362,9 +4377,7 @@ void OnKilled(const std::wstring& name, int killed, int left, int blocked, uint6
     else
         g_toastText = Format(T(L"%s %d개를 끝냈습니다 · %s 돌아옴", L"Ended %s (%d) · %s back"), name.c_str(), killed,
                              Bytes(freed).c_str());
-    if (g_panel)
-        for (auto& [key, row] : g_panel->rows)
-            if (row->name == name) row->busy = false;
+    if (Row* row = FindRow(key)) row->busy = false;
     RefreshPrograms();
 }
 
