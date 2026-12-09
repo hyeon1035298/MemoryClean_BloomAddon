@@ -354,8 +354,16 @@ void LoadPrefs() {
             }
         }
     }
+    // A clean that ended while the file could not be read was not written (OnCleaned). Only
+    // this mod writes the two values, so newer ones in memory are its own: kept, and written
+    // now that the file has been read.
+    bool carried = g_prefs.lastCleanAt > p.lastCleanAt;
+    if (carried) {
+        p.lastCleanAt = g_prefs.lastCleanAt;
+        p.lastFreed = g_prefs.lastFreed;
+    }
     g_prefs = p;
-    if (older) SavePrefs();
+    if (older || carried) SavePrefs();
 }
 
 void SavePrefs() {
@@ -4373,7 +4381,7 @@ void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     g_prefs.lastCleanAt = NowFiletime();
     g_prefs.lastFreed = freed;
     // Not while a read is owed (the file is there but could not be read just now): what is in
-    // memory would go over settings not read yet. The two values then last until that read.
+    // memory would go over settings not read yet. That read keeps the two values and writes them.
     if (g_prefsStamp || !PrefsStamp()) SavePrefs();
     (void)helperUsed;
     (void)ok;
