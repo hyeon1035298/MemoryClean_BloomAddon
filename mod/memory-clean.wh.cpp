@@ -4438,17 +4438,19 @@ void Tick() {
         RefreshClean();
         RefreshPrograms(true);
     }
-    // Automatic cleaning, never twice within 30 s; never the lists that can stall.
+    // Automatic cleaning, never twice within 30 s; never the lists that can stall, so none at
+    // all when those are the only areas picked.
     uint64_t now = GetTickCount64();
+    unsigned areas = g_prefs.areas & ~(kStandby | kModified);
     bool due = false;
     if (g_prefs.autoPercentOn && g_mem.percent >= g_prefs.autoPercent) due = true;
     if (g_prefs.autoIntervalOn &&
         NowFiletime() - g_prefs.lastCleanAt >= uint64_t(g_prefs.autoMinutes) * 60 * 10'000'000ull)
         due = true;
-    if (due && !g_cleaning && now - g_lastAutoAt >= 30'000) {
+    if (due && areas && !g_cleaning && now - g_lastAutoAt >= 30'000) {
         g_lastAutoAt = now;
         Wh_Log(L"auto clean at %d%%", g_percent);
-        StartClean(g_prefs.areas & ~(kStandby | kModified));
+        StartClean(areas);
     }
 }
 
