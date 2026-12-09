@@ -301,6 +301,17 @@ uint64_t PrefsStamp() {
     return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
 }
 
+// A value of another type (a file edited by hand) reads as `fallback`, as a missing one does:
+// GetNamedNumber and GetNamedBoolean throw on it.
+double PrefNumber(const wdj::JsonObject& obj, PCWSTR name, double fallback) {
+    auto value = obj.TryLookup(name);
+    return value && value.ValueType() == wdj::JsonValueType::Number ? value.GetNumber() : fallback;
+}
+bool PrefBool(const wdj::JsonObject& obj, PCWSTR name, bool fallback) {
+    auto value = obj.TryLookup(name);
+    return value && value.ValueType() == wdj::JsonValueType::Boolean ? value.GetBoolean() : fallback;
+}
+
 void LoadPrefs() {
     Prefs p;
     g_prefsStamp = PrefsStamp();  // before the read: a write in between shows as a change
@@ -321,17 +332,17 @@ void LoadPrefs() {
     if (text && !parsed) return;  // read again once the file changes
     if (auto& o = parsed) {
         auto& obj = *o;
-        p.icon = IconStyle(std::clamp(int(obj.GetNamedNumber(L"icon", 1)), 0, 2));
-        p.show = Show(std::clamp(int(obj.GetNamedNumber(L"show", 0)), 0, 2));
-        p.areas = unsigned(obj.GetNamedNumber(L"areas", kDefaultAreas)) & kAllAreas;
-        p.autoPercentOn = obj.GetNamedBoolean(L"autoPercentOn", false);
-        p.autoPercent = std::clamp(int(obj.GetNamedNumber(L"autoPercent", 90)), 50, 99);
-        p.autoIntervalOn = obj.GetNamedBoolean(L"autoIntervalOn", false);
-        p.autoMinutes = std::clamp(int(obj.GetNamedNumber(L"autoMinutes", 30)), 1, 1440);
-        p.sortCpu = obj.GetNamedBoolean(L"sortCpu", false);
-        p.lastCleanAt = uint64_t(obj.GetNamedNumber(L"lastCleanAt", 0));
-        p.lastFreed = uint64_t(obj.GetNamedNumber(L"lastFreed", 0));
-        older = int(obj.GetNamedNumber(L"v", 1)) < kPrefsVersion;
+        p.icon = IconStyle(std::clamp(int(PrefNumber(obj, L"icon", 1)), 0, 2));
+        p.show = Show(std::clamp(int(PrefNumber(obj, L"show", 0)), 0, 2));
+        p.areas = unsigned(PrefNumber(obj, L"areas", kDefaultAreas)) & kAllAreas;
+        p.autoPercentOn = PrefBool(obj, L"autoPercentOn", false);
+        p.autoPercent = std::clamp(int(PrefNumber(obj, L"autoPercent", 90)), 50, 99);
+        p.autoIntervalOn = PrefBool(obj, L"autoIntervalOn", false);
+        p.autoMinutes = std::clamp(int(PrefNumber(obj, L"autoMinutes", 30)), 1, 1440);
+        p.sortCpu = PrefBool(obj, L"sortCpu", false);
+        p.lastCleanAt = uint64_t(PrefNumber(obj, L"lastCleanAt", 0));
+        p.lastFreed = uint64_t(PrefNumber(obj, L"lastFreed", 0));
+        older = int(PrefNumber(obj, L"v", 1)) < kPrefsVersion;
         if (auto list = obj.TryLookup(L"exclude"); list && list.ValueType() == wdj::JsonValueType::Array) {
             if (!older) p.exclude.clear();
             for (auto v : list.GetArray()) {
