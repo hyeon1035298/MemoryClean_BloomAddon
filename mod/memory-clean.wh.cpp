@@ -41,7 +41,7 @@ the working sets of your own programs are trimmed.
 - pill:
   - theme: system
     $name: 테마
-    $description: 위젯과 창의 라이트·다크. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
+    $description: 위젯과 창의 라이트와 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다
     $options:
     - system: Windows 작업표시줄 테마
     - dark: 다크
@@ -54,7 +54,7 @@ the working sets of your own programs are trimmed.
     $description: 창의 모양. Bloom 애드온으로 쓰면 Bloom의 스타일을 따릅니다
     $options:
     - default: 기본
-    - dew: 이슬
+    - dew: 글래스
   $name: 모양
 */
 // ==/WindhawkModSettings==
@@ -106,7 +106,6 @@ the working sets of your own programs are trimmed.
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Documents.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
-#include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
@@ -117,8 +116,9 @@ the working sets of your own programs are trimmed.
 
 #include "../build/gen/helper_sha256.h"  // written by build.sh from the helper it built
 #include "../common/memclean_protocol.h"
-#include "bloom_accent.h"
-#include "dew_shade.h"
+#include "bloom_settings.h"
+#include "bloom_xaml.h"
+#include "tray_thread.h"
 
 namespace wf = winrt::Windows::Foundation;
 namespace wdj = winrt::Windows::Data::Json;
@@ -126,6 +126,7 @@ namespace wux = winrt::Windows::UI::Xaml;
 namespace wuxc = winrt::Windows::UI::Xaml::Controls;
 namespace wuxm = winrt::Windows::UI::Xaml::Media;
 namespace wuxs = winrt::Windows::UI::Xaml::Shapes;
+namespace ui = bloom::ui;
 using winrt::box_value;
 using namespace memclean;
 
@@ -136,7 +137,7 @@ namespace {
 // ============================================================================
 
 std::atomic<bool> g_unloading;
-std::atomic<int> g_pending;  // queued taskbar work and worker threads still running
+std::atomic<int> g_pending;  // worker threads still running
 // Set with g_unloading: what a thread waits on beside its own work, so the unload never
 // finds it asleep. Null only if Windows gave no event; the waits below then go by time.
 HANDLE g_unloadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -162,7 +163,7 @@ Woke WaitOrUnload(HANDLE handle, DWORD ms) {
     return got - WAIT_OBJECT_0 >= first ? Woke::kSignal : Woke::kUnload;
 }
 
-bool g_korean = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
+std::atomic<bool> g_korean = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN;
 PCWSTR T(PCWSTR ko, PCWSTR en) {
     return g_korean ? ko : en;
 }
@@ -209,6 +210,13 @@ std::wstring ModuleDir() {
         return {};
     PathRemoveFileSpecW(path);
     return path;
+}
+
+// Whether nothing is at `path`: false too when Windows cannot tell just now.
+bool Missing(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
 std::optional<std::wstring> ReadText(const std::wstring& path, DWORD maxBytes = 256 * 1024) {
@@ -295,6 +303,10 @@ void SavePrefs();
 
 // Last write time of prefs.json (FILETIME), kept to notice another writer (Bloom's settings page).
 uint64_t g_prefsStamp = 0;
+// Whether g_prefs is what prefs.json holds. Not so while the file is there but could not be read
+// or does not parse: only what the user changes is written then, as anything else would put the
+// defaults or older values over the user's.
+bool g_prefsRead = false;
 uint64_t PrefsStamp() {
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!GetFileAttributesExW((DataDir() + L"\\" + kPrefsFile).c_str(), GetFileExInfoStandard, &data)) return 0;
@@ -314,6 +326,7 @@ bool PrefBool(const wdj::JsonObject& obj, PCWSTR name, bool fallback) {
 
 void LoadPrefs() {
     Prefs p;
+    g_prefsRead = false;
     g_prefsStamp = PrefsStamp();  // before the read: a write in between shows as a change
     bool older = true;
     std::wstring path = DataDir() + L"\\" + kPrefsFile;
@@ -321,15 +334,13 @@ void LoadPrefs() {
     // Only a missing file gets the defaults written. A file that is there but cannot be read
     // just now (another writer holds it) or does not parse keeps what is in memory and on
     // disk, so the user's list is never replaced by the defaults.
-    if (!text) {
-        DWORD error = GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            g_prefsStamp = 0;  // the prefs check a second later reads it again
-            return;
-        }
+    if (!text && !Missing(path)) {
+        g_prefsStamp = 0;  // the prefs check a second later reads it again
+        return;
     }
     auto parsed = ParseObject(text);
     if (text && !parsed) return;  // read again once the file changes
+    g_prefsRead = true;
     if (auto& o = parsed) {
         auto& obj = *o;
         p.icon = IconStyle(std::clamp(int(PrefNumber(obj, L"icon", 1)), 0, 2));
@@ -385,187 +396,19 @@ void SavePrefs() {
     for (auto& name : p.exclude) list.Append(wdj::JsonValue::CreateStringValue(name));
     obj.SetNamedValue(L"exclude", list);
     CreateDirectoryW(DataDir().c_str(), nullptr);
-    if (!WriteText(DataDir() + L"\\" + kPrefsFile, std::wstring(obj.Stringify())))
+    if (!WriteText(DataDir() + L"\\" + kPrefsFile, std::wstring(obj.Stringify()))) {
         Wh_Log(L"prefs not written: %u", GetLastError());
-    else
-        g_prefsStamp = PrefsStamp();
+        return;
+    }
+    g_prefsStamp = PrefsStamp();
+    g_prefsRead = true;
 }
 
 // ============================================================================
-// Look: Bloom's light or dark and glass, as Bloom hands them to its add-ons
+// Look: light or dark, glass and style, as Bloom hands them to its add-ons
 // ============================================================================
 
-// Bloom's design tokens: zinc greys, one ink whose alpha makes every overlay, and the
-// accent picked in Bloom (ReadAccent), Bloom's default rose until it is read.
-struct DewInk;
-struct Palette {
-    uint32_t win, pop, btn, btnHover, fg, muted, faint, ok, warn, dangerText, dangerBtn, hilite, ink, accent;
-    uint32_t ramInk, ramWarn, ramDanger;  // the taskbar icon, as the taskbar add-on colours its usage
-    double tintOpacity, tintLuminosity;
-    const DewInk* dew = nullptr;  // what the Dew look adds; none in the default look
-};
-Palette kDark{0xFF18181B, 0xFF27272A, 0xFF3F3F46, 0xFF52525B, 0xFFECEDEE, 0xFFA1A1AA, 0x99ECEDEE,
-                        0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, bloom::kDefaultAccent.dark,
-                        0xFFECEDEE, 0xFFF7B750, 0xFFE5484D, 0.75, 0.85};
-Palette kLight{0xFFF4F4F5, 0xFFFAFAFA, 0xFFFFFFFF, 0xFFF4F4F5, 0xFF11181C, 0xFF3F3F46, 0xFF52525B,
-                         0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, bloom::kDefaultAccent.light,
-                         0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.75, 0.9};
-constexpr double kWarnPercent = 80, kDangerPercent = 90;
-
-// ---- the Dew look ---------------------------------------------------------------
-// Bloom's style 이슬 (Dew), for the window only; the taskbar icon stays as it is. The glass is
-// frosted, with a dark line outside it and a rim inside that is bright at the top, and it
-// casts two soft shadows (DewShade). What
-// stands on it is a raised face: a lighter fill with a 1 px light along its top and no
-// outline. A well (a segment's ground) is sunk under a shade instead. A control up to 36
-// tall is a capsule; modules sit kDewGap inside the window and take its corner less that.
-
-struct DewInk {
-    uint32_t edge, rimTop, rimMid, rimLow;  // the line outside the glass; the rim, from its top down
-    uint32_t mod, lift;                     // a module's fill; the light along a raised face's top
-    // The shade along the bottom of a small button. It stands on a module, and in the light
-    // theme its fill and its top light are all but the module's own: the shade is its shape.
-    uint32_t smallLow;
-    // A segment's well and its chosen item; the shade over the well's top and the one under the item.
-    uint32_t seg, segOn, wellShade, onShade;
-    // A bar's track; a switch's track while off, its knob and the shade under it; the line between a module's rows.
-    uint32_t thin, off, knob, knobShade, div;
-    // The chosen fill under words (SelectionShade of the accent), the light along its top, the shade along its bottom.
-    uint32_t sel, selTop, selLow;
-    uint32_t castWide, castFoot;  // the window's shadows: the wide one under it, the short one at its foot
-    uint32_t knobOn;              // the knob of a switch that is on (KnobOn)
-};
-DewInk kDewInkDark{0x8C040408, 0x3DFFFFFF, 0x12FFFFFF, 0x0AFFFFFF, 0x12FFFFFF, 0x1CFFFFFF, 0,
-                   0x12FFFFFF, 0x30FFFFFF, 0x3D040408, 0x2E040408, 0x2BFFFFFF, 0x33FFFFFF, 0xFFF4F4F5,
-                   0x4D040408, 0x12FFFFFF, 0xFFCB3967, 0x2EFFFFFF, 0x1F040408, 0x80060414, 0x4D060414, 0xFFF4F4F5};
-DewInk kDewInkLight{0x21111111, 0xF0F8F8F8, 0x80F8F8F8, 0x4DF8F8F8, 0x94FAFAFA, 0xE6FAFAFA, 0x2E040408,
-                    0x11111111, 0xFFFAFAFA, 0x17040408, 0x2E040408, 0x1C111111, 0x26111111, 0xFFFAFAFA,
-                    0x4D040408, 0x0F111111, 0xFFCB3967, 0x33FAFAFA, 0x1A040408, 0x3828183C, 0x1F28183C, 0xFFFAFAFA};
-// The palettes of the Dew look: the frost as win and pop (a little less see-through than the
-// default window's glass), a raised control as btn, the quieter words a step stronger than
-// on the default window. The rest is the default's.
-Palette kDewDark{0xFF202025, 0xFF202025, 0x1FFFFFFF, 0x2BFFFFFF, 0xFFECEDEE, 0xFFCDCDD5, 0xFFBDBDC7,
-                 0xFF17C964, 0xFFF7B750, 0xFFE77578, 0xFFC62F35, 0x14FFFFFF, 0x00FFFFFF, bloom::kDefaultAccent.dark,
-                 0xFFECEDEE, 0xFFF7B750, 0xFFE5484D, 0.78, 0.9, &kDewInkDark};
-Palette kDewLight{0xFFF2F2F6, 0xFFF2F2F6, 0xD1FAFAFA, 0xF2FAFAFA, 0xFF11181C, 0xFF3F3F46, 0xFF4C4C55,
-                  0xFF0E793C, 0xFF62420E, 0xFFB3363A, 0xFFDC3E42, 0x99FAFAFA, 0x00111111, bloom::kDefaultAccent.light,
-                  0xFF11181C, 0xFFB7791F, 0xFFDC3E42, 0.8, 0.92, &kDewInkLight};
-constexpr uint32_t kOnSel = 0xFFFAFAFA;  // words on the chosen fill
-constexpr uint32_t kDeepInk = 0xFF18181B;  // the dark ink drawn on a pale accent
-constexpr double kDewWindow = bloom::kDewWindow, kDewGap = 4, kDewModule = kDewWindow - kDewGap, kDewCapsuleMax = 36;
-// OKLCH: lightness 0 to 1, chroma, hue in degrees. A colour darkened here keeps the hue it
-// is seen as.
-struct Oklch {
-    double l, c, h;
-};
-
-constexpr double kPi = 3.14159265358979323846;
-
-Oklch ToOklch(uint32_t argb) {
-    auto linear = [](BYTE v) {
-        double x = v / 255.0;
-        return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
-    };
-    double r = linear(BYTE(argb >> 16)), g = linear(BYTE(argb >> 8)), b = linear(BYTE(argb));
-    double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-    double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-    double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-    double a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
-    double bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
-    double hue = std::atan2(bb, a) * 180 / kPi;
-    return {0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, std::sqrt(a * a + bb * bb), hue < 0 ? hue + 360 : hue};
-}
-
-// The linear sRGB of (l, c, h) into `rgb`; false when sRGB cannot show it.
-bool OklchFits(double l, double c, double h, double rgb[3]) {
-    double rad = h * kPi / 180, a = c * std::cos(rad), b = c * std::sin(rad);
-    auto cube = [](double v) { return v * v * v; };
-    double l3 = cube(l + 0.3963377774 * a + 0.2158037573 * b);
-    double m3 = cube(l - 0.1055613458 * a - 0.0638541728 * b);
-    double s3 = cube(l - 0.0894841775 * a - 1.2914855480 * b);
-    rgb[0] = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-    rgb[1] = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-    rgb[2] = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-    return std::all_of(rgb, rgb + 3, [](double v) { return v >= -1e-6 && v <= 1 + 1e-6; });
-}
-
-// The sRGB colour at (l, c, h); past what sRGB shows at this lightness, the most chroma it
-// does show there, found by halving.
-uint32_t FromOklch(double l, double c, double h) {
-    double rgb[3];
-    if (!OklchFits(l, c, h, rgb)) {
-        double lo = 0, hi = c;
-        for (int i = 0; i < 20; i++) {
-            double mid = (lo + hi) / 2;
-            (OklchFits(l, mid, h, rgb) ? lo : hi) = mid;
-        }
-        OklchFits(l, lo, h, rgb);
-    }
-    auto byte = [](double v) {
-        double x = std::clamp(v, 0.0, 1.0);
-        return uint32_t(std::lround((x <= 0.0031308 ? 12.92 * x : 1.055 * std::pow(x, 1 / 2.4) - 0.055) * 255));
-    };
-    return 0xFF000000u | byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]);
-}
-
-// WCAG contrast of two opaque colours.
-double Contrast(uint32_t a, uint32_t b) {
-    auto luminance = [](uint32_t argb) {
-        auto linear = [](BYTE v) {
-            double x = v / 255.0;
-            return x <= 0.03928 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * linear(BYTE(argb >> 16)) + 0.7152 * linear(BYTE(argb >> 8)) + 0.0722 * linear(BYTE(argb));
-    };
-    double x = luminance(a), y = luminance(b);
-    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
-}
-
-constexpr double kSelContrast = 4.5, kSelStandOut = 1.4, kShadeStep = 0.01;
-
-// The chosen fill, by Bloom's own formula: the accent, darkened a step of OKLCH lightness
-// at a time along its own hue until kOnSel words reach 4.5:1 on it (rose #E04E78 becomes
-// #CB3967); one dark enough already stays as it is.
-uint32_t SelectionShade(uint32_t accent) {
-    uint32_t c = accent | 0xFF000000u;
-    if (Contrast(c, kOnSel) >= kSelContrast) return c;
-    Oklch o = ToOklch(c);
-    for (int k = 1; o.l - k * kShadeStep > 0; k++) {
-        c = FromOklch(o.l - k * kShadeStep, o.c, o.h);
-        if (Contrast(c, kOnSel) >= kSelContrast) return c;
-    }
-    return 0xFF000000u;
-}
-
-// The same in the theme shown. On the dark glass a shade that barely differs from it
-// (gray's, a dark colour of one's own) is lifted to the lightest the words still read on.
-uint32_t SelectionShade(uint32_t accent, bool dark) {
-    uint32_t c = SelectionShade(accent);
-    if (!dark || Contrast(c, kDewDark.pop) >= kSelStandOut) return c;
-    Oklch o = ToOklch(c);
-    uint32_t best = c;
-    for (int k = 1; o.l + k * kShadeStep < 1; k++) {
-        uint32_t lighter = FromOklch(o.l + k * kShadeStep, o.c, o.h);
-        if (Contrast(lighter, kOnSel) < kSelContrast) break;
-        best = lighter;
-    }
-    return best;
-}
-
-// What is drawn on the accent itself, as Bloom's own ink on it: the theme's own ink, or the
-// other one where a pale or deep accent leaves it under 3:1 and the other reads better.
-uint32_t OnAccent(uint32_t accent, bool dark) {
-    uint32_t ink = dark ? kDeepInk : kOnSel, other = dark ? kOnSel : kDeepInk;
-    double own = Contrast(ink, accent);
-    return own >= 3 || own >= Contrast(other, accent) ? ink : other;
-}
-
-// The knob of a switch that is on: the light knob, or where the accent is too close to it to
-// show it (gray, a pale colour of one's own: under kSelStandOut) the ink drawn on the accent,
-// as Bloom's own switch does.
-uint32_t KnobOn(const DewInk& d, uint32_t accent, bool dark) {
-    return Contrast(d.knob, accent) >= kSelStandOut ? d.knob : OnAccent(accent, dark);
-}
+constexpr int kWarnPercent = 80, kDangerPercent = 90;  // the usage turns amber, then red
 
 // ---- the accent ---------------------------------------------------------------
 // Bloom keeps its accent in its settings.json ("accent": a preset, or "custom" with
@@ -625,55 +468,20 @@ AccentPair WindowsAccent() {
     return known.value_or(bloom::kDefaultAccent);
 }
 
-AccentPair ReadAccent() {
-    if (auto o = ParseObject(ReadText(bloom::SettingsPath(), 4 * 1024 * 1024))) {
-        auto key = std::wstring(o->GetNamedString(bloom::kSettingsAccent, bloom::kAccentPresets[0].key));
-        auto custom = std::wstring(o->GetNamedString(bloom::kSettingsAccentCustom, L""));
-        return bloom::ResolveAccent(key, custom).value_or(bloom::kDefaultAccent);
-    }
-    return WindowsAccent();
-}
+// ---- the look -----------------------------------------------------------------
 
-// Puts the accent into the palettes; true when it changed. The Dew look's chosen fill is
-// shaded from the light theme's accent in both themes, as Bloom's selected rows are.
-bool ApplyAccent(const AccentPair& a) {
-    if (kDark.accent == a.dark && kLight.accent == a.light) return false;
-    kDark.accent = kDewDark.accent = a.dark;
-    kLight.accent = kDewLight.accent = a.light;
-    kDewInkDark.sel = SelectionShade(a.light, true);
-    kDewInkLight.sel = SelectionShade(a.light, false);
-    kDewInkDark.knobOn = KnobOn(kDewInkDark, a.dark, true);
-    kDewInkLight.knobOn = KnobOn(kDewInkLight, a.light, false);
-    return true;
-}
-
-// Bloom's settings file is looked at again only when its time changed. While it is not
-// there the accent is Windows', which WindowsAccent keeps between the looks.
-FILETIME g_bloomSettingsTime{};
-bool RefreshAccent() {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    FILETIME t{};
-    if (GetFileAttributesExW(bloom::SettingsPath().c_str(), GetFileExInfoStandard, &data)) t = data.ftLastWriteTime;
-    bool there = t.dwLowDateTime || t.dwHighDateTime;
-    if (there && !CompareFileTime(&t, &g_bloomSettingsTime)) return false;
-    g_bloomSettingsTime = t;
-    return ApplyAccent(there ? ReadAccent() : WindowsAccent());
-}
-
-struct Look {
-    bool known = false;  // from Bloom; else the taskbar's own theme
+// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets
+// to its theme and its glass.
+struct Appearance {
+    bool known = false;  // the theme is from Bloom; else the taskbar's own
     bool dark = true;
     bool glass = true;
-    bool dew = false;  // Bloom's style is 이슬 (Dew)
+    bloom::Style style = bloom::Style::kDefault;
 };
-Look g_look;
+Appearance g_look;  // taskbar thread
 
-// The add-on's own settings (pill.theme, pill.glass, pill.uiStyle), which Bloom sets to its
-// theme, glass and style. With "system" the widget follows the taskbar it sits on,
-// PillTaskbar's or Windows' own. A style other than "dew", or none (an older Bloom writes
-// none), is the default look.
-Look ReadLook() {
-    Look look;
+Appearance ReadLook() {
+    Appearance look;
     PCWSTR theme = Wh_GetStringSetting(L"pill.theme");
     if (theme && (!wcscmp(theme, L"dark") || !wcscmp(theme, L"light"))) {
         look.known = true;
@@ -682,29 +490,61 @@ Look ReadLook() {
     Wh_FreeStringSetting(theme);
     look.glass = Wh_GetIntSetting(L"pill.glass") != 0;
     PCWSTR style = Wh_GetStringSetting(L"pill.uiStyle");
-    look.dew = style && !wcscmp(style, L"dew");
+    look.style = bloom::StyleOf(std::wstring_view(style ? style : L""));
     Wh_FreeStringSetting(style);
     return look;
 }
 
-const Palette& PaletteFor(const wux::FrameworkElement& onTaskbar) {
-    bool dark = g_look.known ? g_look.dark
-                             : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
-    return dark ? kDark : kLight;
+// With the theme "system" the widget and its window follow the taskbar they are on,
+// PillTaskbar's or Windows' own.
+bool DarkOn(const wux::FrameworkElement& onTaskbar) {
+    return g_look.known ? g_look.dark : !onTaskbar || onTaskbar.ActualTheme() != wux::ElementTheme::Light;
 }
 
-// The palette the window is drawn with: the widget's, or the Dew look's of the same theme.
-const Palette& WindowPalette(const wux::FrameworkElement& onTaskbar) {
-    const Palette& c = PaletteFor(onTaskbar);
-    return !g_look.dew ? c : &c == &kLight ? kDewLight : kDewDark;
+// Bloom's transparency for the glass, and the style shown with its glass at it, for the light theme and the dark one.
+int g_see = bloom::kOwnSee, g_cards = bloom::kOwnCards;
+bloom::Look g_looks[2];
+
+const bloom::Look& LookOf(bool dark) {
+    return g_looks[dark];
 }
 
-bool IsLight(const Palette& c) {
-    return &c == &kLight || &c == &kDewLight;
+// What follows the accent in the style shown, for the light theme and the dark one. Kept, as
+// it takes a search to work out: MixTones is called when the accent, the glass or the style changes.
+AccentPair g_accent = bloom::kDefaultAccent;
+bloom::Tones g_tones[2];
+
+void MixTones() {
+    for (bool dark : {false, true}) {
+        g_looks[dark] = bloom::LookFor(g_look.style, dark);
+        if (g_look.glass) g_looks[dark] = bloom::GlassAt(g_looks[dark], g_see, g_cards);
+        g_tones[dark] = bloom::TonesFor(g_looks[dark], g_accent);
+    }
 }
 
-wuxm::SolidColorBrush Brush(uint32_t argb) {
-    return wuxm::SolidColorBrush(winrt::Windows::UI::Color{BYTE(argb >> 24), BYTE(argb >> 16), BYTE(argb >> 8), BYTE(argb)});
+// Read Bloom's preferences on the taskbar thread only on a change, falling back to the Windows accent without them.
+bloom::PrefsFile g_bloom;
+bool RefreshAccent() {
+    bool changed = false;
+    AccentPair accent = g_accent;
+    if (g_bloom.Changed()) {
+        auto prefs = g_bloom.Read();
+        if (!prefs) return false;
+        bloom::SetAnimation(prefs->animation);
+        bloom::g_language = prefs->language;
+        bool korean = prefs->language == bloom::Language::kKorean;
+        bool gauge = bloom::g_gauge.exchange(prefs->gauge) != prefs->gauge;
+        changed = korean != g_korean || prefs->see != g_see || prefs->cards != g_cards || gauge;
+        g_korean = korean;
+        g_see = prefs->see;
+        g_cards = prefs->cards;
+        accent = prefs->accent;
+    }
+    if (!g_bloom.Found()) accent = WindowsAccent();
+    if (!changed && accent == g_accent) return false;
+    g_accent = accent;
+    MixTones();
+    return true;
 }
 
 // One brush per colour for the taskbar icons, which are drawn again and again in the same
@@ -715,52 +555,11 @@ std::unordered_map<uint32_t, wuxm::SolidColorBrush> g_sharedBrushes;
 wuxm::SolidColorBrush SharedBrush(uint32_t argb) {
     if (auto it = g_sharedBrushes.find(argb); it != g_sharedBrushes.end()) return it->second;
     if (g_sharedBrushes.size() >= 64) g_sharedBrushes.clear();  // the icons use about a dozen
-    return g_sharedBrushes.emplace(argb, Brush(argb)).first->second;
+    return g_sharedBrushes.emplace(argb, ui::Brush(argb)).first->second;
 }
 
 void DropSharedBrushes() {
     g_sharedBrushes.clear();
-}
-
-// A Thickness or CornerRadius boxed by XAML itself. box_value boxes these XAML structs in
-// this DLL, and a style or resource dictionary that keeps the box would release it after
-// the DLL is unloaded.
-wf::IInspectable XamlBox(wux::Thickness t) {
-    wuxc::Border b;
-    b.Padding(t);
-    return b.GetValue(wuxc::Border::PaddingProperty());
-}
-
-wf::IInspectable XamlBox(wux::CornerRadius r) {
-    wuxc::Border b;
-    b.CornerRadius(r);
-    return b.GetValue(wuxc::Border::CornerRadiusProperty());
-}
-
-uint32_t WithAlpha(uint32_t argb, BYTE alpha) {
-    return (argb & 0x00FFFFFF) | (uint32_t(alpha) << 24);
-}
-
-// The ink at a percent of alpha: the tokens' w5, w8, w10, w15, w25.
-uint32_t Ink(const Palette& c, int percent) {
-    return WithAlpha(c.ink, BYTE(percent * 255 / 100));
-}
-
-wuxm::Brush GlassBrush(const Palette& c) {
-    if (!g_look.glass) return Brush(c.pop);
-    auto color = Brush(c.pop).Color();
-    wuxm::AcrylicBrush glass;
-    glass.BackgroundSource(wuxm::AcrylicBackgroundSource::HostBackdrop);
-    glass.TintColor(color);
-    glass.TintOpacity(c.tintOpacity);
-    glass.TintLuminosityOpacity(c.tintLuminosity);
-    glass.FallbackColor(color);
-    return glass;
-}
-
-// Bars are the accent, solid; above 90 % the usage bar turns red.
-uint32_t BarColor(const Palette& c, double percent) {
-    return percent >= kDangerPercent ? c.dangerBtn : c.accent;
 }
 
 // ============================================================================
@@ -851,18 +650,13 @@ bool IsSecondary(HWND hwnd) {
 
 std::vector<HWND> Taskbars() {
     std::vector<HWND> list;
-    EnumWindows(
-        [](HWND hwnd, LPARAM param) -> BOOL {
-            wchar_t cls[32];
+    for (PCWSTR cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
+        HWND hwnd = nullptr;
+        while ((hwnd = FindWindowExW(nullptr, hwnd, cls, nullptr))) {
             DWORD pid = 0;
-            if (GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId() &&
-                GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) &&
-                (_wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0))
-                ((std::vector<HWND>*)param)->push_back(hwnd);
-            return TRUE;
-        },
-        (LPARAM)&list);
-    std::ranges::stable_partition(list, [](HWND h) { return !IsSecondary(h); });
+            if (GetWindowThreadProcessId(hwnd, &pid) && pid == GetCurrentProcessId()) list.push_back(hwnd);
+        }
+    }
     return list;
 }
 
@@ -1055,83 +849,10 @@ int TaskbarSide(const TaskbarLook& look) {
 
 // ---- running work on the taskbar thread ---------------------------------------
 
-UINT RunMsg() {
-    static UINT msg = RegisterWindowMessageW(L"MemoryClean_Run");
-    return msg;
-}
+using bloom::tray::HoldTaskbar;
 
-// An auto-hiding taskbar stays out while the window is open on it, as it does for
-// Windows' own tray windows: the tray's hide check (timer 2, as TrayUI::_SetAutoHideTimer
-// sets it) skips its ticks then. While the taskbar is in front Windows keeps it out by
-// itself, so those ticks go on.
-constexpr UINT_PTR kTrayHideTimer = 2;
-HWND g_holdTaskbar;  // taskbar thread
-
-LRESULT CALLBACK TaskbarSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, DWORD_PTR) {
-    if (msg == WM_TIMER && wParam == kTrayHideTimer && hwnd == g_holdTaskbar && GetForegroundWindow() != hwnd)
-        return 0;
-    if (msg == RunMsg() && lParam) {
-        try {
-            (*(std::function<void()>*)lParam)();
-        } catch (...) {
-            Wh_Log(L"taskbar work failed: %08X", winrt::to_hresult());
-        }
-        return 0;
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-HWND g_subclassed;
-
-// Holds `taskbar` out (null lets go). Called on the taskbar thread.
-void HoldTaskbar(HWND taskbar) {
-    if (g_holdTaskbar == taskbar) return;
-    if (g_holdTaskbar && g_holdTaskbar != g_subclassed)
-        WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_holdTaskbar, TaskbarSubclass);
-    g_holdTaskbar = nullptr;
-    if (taskbar && (taskbar == g_subclassed ||
-                    WindhawkUtils::SetWindowSubclassFromAnyThread(taskbar, TaskbarSubclass, 0)))
-        g_holdTaskbar = taskbar;
-}
-
-// Runs `work` on the window's thread and waits for it.
-bool RunOn(HWND hwnd, std::function<void()> work) {
-    if (!hwnd) return false;
-    if (g_subclassed != hwnd) {
-        if (g_subclassed) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
-        g_subclassed = nullptr;
-        if (!WindhawkUtils::SetWindowSubclassFromAnyThread(hwnd, TaskbarSubclass, 0)) return false;
-        g_subclassed = hwnd;
-    }
-    SendMessageW(hwnd, RunMsg(), 0, (LPARAM)&work);
-    return true;
-}
-
-winrt::Windows::System::DispatcherQueue g_queue{nullptr};  // the taskbar thread's, set there
-
-// Runs `work` on the taskbar thread later, from any thread.
-bool Post(std::function<void()> work) {
-    auto queue = g_queue;
-    if (g_unloading || !queue) return false;
-    g_pending++;
-    bool queued = false;
-    try {
-        queued = queue.TryEnqueue([work = std::move(work)]() mutable {
-            if (!g_unloading) {
-                try {
-                    work();
-                } catch (...) {
-                    Wh_Log(L"posted work failed: %08X", winrt::to_hresult());
-                }
-            }
-            work = nullptr;  // what it holds (revokers among them) goes while the unload still waits
-            g_pending--;
-        });
-    } catch (...) {
-    }
-    if (!queued) g_pending--;
-    return queued;
-}
+// Work posted to the taskbar thread from any other, and Stop's way there (Wh_ModBeforeUninit).
+[[clang::no_destroy]] bloom::TaskbarThread g_thread{g_unloading};
 
 // A reference to this DLL for a thread of its own, which the thread lets go of with
 // FreeLibraryAndExitThread as its last step. The unload waits for such a thread only so
@@ -1166,17 +887,25 @@ DWORD WINAPI WorkerMain(void* param) {
 
 // A worker thread the unload waits for. A plain Windows thread rather than std::thread,
 // whose start code around the work would still run in this DLL after the reference goes.
-void Worker(std::function<void()> work) {
+bool Worker(auto work) {
+    WorkerJob* job;
+    try {
+        job = new WorkerJob{nullptr, std::move(work)};
+    } catch (...) {
+        Wh_Log(L"worker job not created");
+        return false;
+    }
+    job->self = HoldSelf();
     g_pending++;
-    auto* job = new WorkerJob{HoldSelf(), std::move(work)};
     if (HANDLE thread = CreateThread(nullptr, 0, WorkerMain, job, 0, nullptr)) {
         CloseHandle(thread);
-        return;
+        return true;
     }
     Wh_Log(L"worker not started: %u", GetLastError());
     if (job->self) FreeLibrary(job->self);
     delete job;
     g_pending--;
+    return false;
 }
 
 // ============================================================================
@@ -1347,7 +1076,6 @@ struct HelperResult {
     bool ok = false;
     std::wstring error;
     std::vector<std::wstring> failed;
-    int killed = 0;
 };
 
 // Worker thread. The helper's result for `id`, or false while the file holds none.
@@ -1357,7 +1085,6 @@ bool ReadHelperResult(const std::wstring& id, HelperResult& result) {
     result.ran = true;
     result.ok = o->GetNamedBoolean(L"ok", false);
     result.error = o->GetNamedString(L"error", L"");
-    result.killed = int(o->GetNamedNumber(L"killed", 0));
     if (auto list = o->TryLookup(L"failed"); list && list.ValueType() == wdj::JsonValueType::Array)
         for (auto v : list.GetArray())
             if (v.ValueType() == wdj::JsonValueType::String) result.failed.push_back(std::wstring(v.GetString()));
@@ -1556,10 +1283,10 @@ void TrimOwnWorkingSets(const std::vector<std::wstring>& exclude) {
 }
 
 void StartClean(unsigned areas) {
-    if (g_cleaning.exchange(true)) return;
     std::vector<std::wstring> exclude = g_prefs.exclude;
+    if (g_cleaning.exchange(true)) return;
     bool helper = g_helper == HelperState::kReady;
-    Worker([areas, exclude, helper] {
+    bool started = Worker([areas, exclude = std::move(exclude), helper] {
         uint64_t before = ReadMem().used;
         bool ok = true, used = false;
         if (helper) {
@@ -1573,8 +1300,9 @@ void StartClean(unsigned areas) {
         uint64_t after = ReadMem().used;
         uint64_t freed = before > after ? before - after : 0;
         Wh_Log(L"cleaned %llu MB (helper %d, ok %d)", freed >> 20, used, ok);
-        if (!Post([freed, used, ok] { OnCleaned(freed, used, ok); })) g_cleaning = false;
+        if (!g_thread.Post([freed, used, ok] { OnCleaned(freed, used, ok); })) g_cleaning = false;
     });
+    if (!started) g_cleaning = false;
 }
 
 struct KillTarget {
@@ -1587,20 +1315,23 @@ struct KillTarget {
 // unless it shows a window of its own on top (a "save changes?" question).
 // owner: the window a UAC prompt belongs to, the taskbar the add-on's window opened from.
 // key: the row's, which the result frees again (its name can change while this runs).
-void StartKill(const std::wstring& key, const std::wstring& name, std::vector<KillTarget> targets, HWND owner) {
+bool StartKill(const std::wstring& key, const std::wstring& name, std::vector<KillTarget> targets, HWND owner) {
     bool helper = g_helper == HelperState::kReady;
-    Worker([key, name, targets, helper, owner] {
+    return Worker([key, name, targets = std::move(targets), helper, owner] {
         struct Open {
             KillTarget t;
             HANDLE h;
         };
         std::vector<Open> open;
+        int killed = 0, left = 0, blocked = 0;
         for (auto& t : targets) {
             HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, t.pid);
             if (h && ProcessCreated(h) == t.created)
                 open.push_back({t, h});
             else if (h)
                 CloseHandle(h);
+            else if (GetLastError() == ERROR_ACCESS_DENIED)
+                left++;  // it runs, out of this process's reach; any other error: it has ended
         }
         std::unordered_set<DWORD> pids;
         for (auto& o : open) pids.insert(o.t.pid);
@@ -1629,22 +1360,17 @@ void StartKill(const std::wstring& key, const std::wstring& name, std::vector<Ki
                 return TRUE;
             },
             (LPARAM)&asking);
-        int killed = 0, blocked = 0;
-        uint64_t freed = 0;
         std::wstring adminArg;
         size_t adminCount = 0;  // at most kMaxKillTargets: more would be refused as bad arguments,
                                 // which reads as a helper too old for "--ask"
         for (auto& o : open) {
-            if (WaitForSingleObject(o.h, 0) == WAIT_OBJECT_0) {
-                killed++;
-                freed += o.t.privateWs;
-            } else if (asking.contains(o.t.pid)) {
+            // An unload ends the wait above early, so nothing may be ended by force from there on.
+            if (g_unloading) break;
+            if (WaitForSingleObject(o.h, 0) == WAIT_OBJECT_0) continue;
+            if (asking.contains(o.t.pid)) {
                 blocked++;
             } else if (HANDLE t = OpenProcess(PROCESS_TERMINATE, FALSE, o.t.pid)) {
-                if (TerminateProcess(t, 1) && WaitForSingleObject(o.h, 2000) == WAIT_OBJECT_0) {
-                    killed++;
-                    freed += o.t.privateWs;
-                }
+                if (TerminateProcess(t, 1)) WaitForSingleObject(o.h, 2000);
                 CloseHandle(t);
             } else if (GetLastError() == ERROR_ACCESS_DENIED && adminCount < kMaxKillTargets) {
                 adminCount++;
@@ -1652,17 +1378,21 @@ void StartKill(const std::wstring& key, const std::wstring& name, std::vector<Ki
             }
         }
         bool cancelled = false;
-        if (!adminArg.empty() && helper) {
+        if (!adminArg.empty() && helper && !g_unloading) {
             std::wstring id = NewId();
-            auto r = AskHelper(Format(L"v%d kill %s ", kHelperProtocol, id.c_str()) + adminArg, id, owner, &cancelled);
-            killed += r.killed;
+            AskHelper(Format(L"v%d kill %s ", kHelperProtocol, id.c_str()) + adminArg, id, owner, &cancelled);
         }
-        int left = 0;
+        uint64_t freed = 0;
         for (auto& o : open) {
-            if (WaitForSingleObject(o.h, 0) != WAIT_OBJECT_0) left++;
+            if (WaitForSingleObject(o.h, 0) == WAIT_OBJECT_0) {
+                killed++;
+                freed += o.t.privateWs;
+            } else {
+                left++;
+            }
             CloseHandle(o.h);
         }
-        Post([key, name, killed, left, blocked, freed, cancelled] {
+        g_thread.Post([key, name, killed, left, blocked, freed, cancelled] {
             OnKilled(key, name, killed, left, blocked, freed, cancelled);
         });
     });
@@ -1724,21 +1454,17 @@ std::vector<Meter> MetersOf(Show show) {
 }
 
 // The icon's colour at a percent: the taskbar's ink, amber from 80, red from 90.
-uint32_t MeterColor(const Palette& c, int percent) {
-    return percent >= kDangerPercent ? c.ramDanger : percent >= kWarnPercent ? c.ramWarn : c.ramInk;
+uint32_t MeterColor(const bloom::Look& look, int percent) {
+    auto ink = bloom::BarInkOf(look);
+    return percent >= kDangerPercent ? ink.danger : percent >= kWarnPercent ? ink.warn : ink.text;
 }
 
 // The number's size in box units: three digits get smaller.
 double NumberSize(int percent) {
     return percent >= 100 ? 7.8 : 10;
 }
-constexpr PCWSTR kFont = L"Segoe UI, Malgun Gothic";  // Bloom's own pair
 // Other Bloom add-ons in the tray find this one by name (the brightness add-on sits left of it).
 constexpr PCWSTR kWidgetName = L"BloomAddon.memory-clean";
-
-winrt::Windows::UI::Text::FontWeight Weight(int weight) {
-    return {uint16_t(weight)};
-}
 
 // The ink of bold Segoe UI text, from DirectWrite: x from the text's left edge, y from
 // its baseline (up is negative), and where the baseline sits under the line's top.
@@ -1772,15 +1498,6 @@ std::optional<InkBox> MeasureInk(const std::wstring& s, double size) {
     return box;
 }
 
-// Event revokers: an element's handlers are revoked when these go, so a handler in this
-// DLL never outlives it in XAML.
-using Handlers = std::vector<std::shared_ptr<void>>;
-
-template <class R>
-void Hold(Handlers& handlers, R&& revoker) {
-    handlers.push_back(std::make_shared<std::decay_t<R>>(std::forward<R>(revoker)));
-}
-
 // Puts a TextBlock on its Canvas with the ink of its text, not its line box, centred on
 // (cx, cy): a line box keeps room above the digits, so centring it puts them low. XAML draws
 // text pushed down to whole pixels, so the top goes on a whole pixel and the baseline is
@@ -1808,7 +1525,7 @@ struct MeterIcon {
     std::vector<wuxs::Rectangle> pins;
     wuxc::TextBlock text{nullptr};
     double scale = 1;
-    Handlers handlers;  // the canvas's
+    ui::Handlers handlers;  // the canvas's
 
     void Build(Meter m, double s) {
         meter = m;
@@ -1845,12 +1562,12 @@ struct MeterIcon {
         }
         inner.Children().Append(body);
         text = wuxc::TextBlock();
-        text.FontFamily(wuxm::FontFamily(kFont));
+        text.FontFamily(wuxm::FontFamily(ui::kFont));
         text.FontWeight(winrt::Windows::UI::Text::FontWeights::Bold());
         inner.Children().Append(text);
         canvas.Children().Append(inner);
         // The pixel grid is known once the icon is on a taskbar.
-        Hold(handlers, canvas.Loaded(winrt::auto_revoke, [t = text, m, s](auto&&, auto&&) { PlaceText(t, m, s); }));
+        ui::Keep(handlers, canvas.Loaded(winrt::auto_revoke, [t = text, m, s](auto&&, auto&&) { PlaceText(t, m, s); }));
     }
 
     static void PlaceText(const wuxc::TextBlock& t, Meter m, double s) {
@@ -1858,9 +1575,9 @@ struct MeterIcon {
         PlaceInk(t, b.x + b.w / 2, b.y + b.h / 2, s);
     }
 
-    void Paint(int percent, IconStyle style, const Palette& c) {
+    // `inside`: the number's colour on a solid icon.
+    void Paint(int percent, IconStyle style, uint32_t color, uint32_t inside) {
         auto& b = OutlineOf(meter).body;
-        uint32_t color = MeterColor(c, percent);
         auto brush = SharedBrush(color);
         body.Stroke(brush);
         for (auto& p : pins) p.Fill(brush);
@@ -1869,14 +1586,14 @@ struct MeterIcon {
         } else {
             fill.Visibility(wux::Visibility::Visible);
             bool solid = style == IconStyle::kSolid;
-            fill.Fill(SharedBrush(solid ? color : WithAlpha(color, 0x47)));
+            fill.Fill(SharedBrush(solid ? color : bloom::Faded(color, 0.28)));
             wuxm::RectangleGeometry clip;
             clip.Rect({0, 0, float(solid ? b.w : b.w * std::clamp(percent, 0, 100) / 100.0), float(b.h)});
             fill.Clip(clip);
         }
         text.Text(std::to_wstring(percent));
         text.FontSize(NumberSize(percent));
-        text.Foreground(SharedBrush(style == IconStyle::kSolid ? c.win : color));
+        text.Foreground(SharedBrush(style == IconStyle::kSolid ? inside : color));
         PlaceText(text, meter, scale);
     }
 };
@@ -1889,12 +1606,12 @@ struct Widget {
     Show show{};
     std::vector<int> shown;  // the numbers drawn, one per icon
     IconStyle style{};
-    const Palette* palette = nullptr;
+    const bloom::Look* look = nullptr;  // painted with
     double grid = 0;   // the pixel grid the numbers were placed on
     std::wstring tip;  // the tooltip and name as last set
     bool hover = false;
     bool column = false;  // the icons stand one above the other, as in a tray that is a column
-    Handlers handlers;  // root's
+    ui::Handlers handlers;  // root's
 };
 std::vector<std::unique_ptr<Widget>> g_widgets;  // taskbar thread
 Mem g_mem;
@@ -1909,7 +1626,7 @@ int PercentOf(Meter m) {
 
 std::wstring TipOf(Meter m) {
     if (m == Meter::kCpu) return Format(T(L"CPU %d %%", L"CPU %d%%"), g_cpu);
-    return Format(T(L"메모리 %d %% · %s / %s GB", L"Memory %d%% · %s / %s GB"), g_percent, Gb(g_mem.used).c_str(),
+    return Format(T(L"메모리 %d %%, %s / %s GB", L"Memory %d%%, %s / %s GB"), g_percent, Gb(g_mem.used).c_str(),
                   Gb(g_mem.total).c_str());
 }
 
@@ -1946,8 +1663,11 @@ double GridOf(const Widget& w) {
     return root ? root.RasterizationScale() : 0;
 }
 
-uint32_t HoverFill(const Widget& w) {
-    return w.hover ? 0x2E7F7F7F : 0;
+// The plate behind the icons, lit while the pointer is on them.
+void PaintPlate(const Widget& w, const bloom::Look& look) {
+    constexpr float kTall = 32;  // of the plate, in a row and of a cell in a column
+    w.root.CornerRadius(ui::Round(bloom::Corner(look, kTall)));
+    w.root.Background(SharedBrush(w.hover ? look.plane1 : 0));
 }
 
 // The tooltip and the name read out, set only when their text changed.
@@ -1961,10 +1681,10 @@ void ShowTip(Widget& w) {
 }
 
 // Draws what changed: an icon whose number is no longer the one drawn, or every icon when
-// the style, the palette or the pixel grid changed or `force` says so. A tick that changes
+// the style, the look or the pixel grid changed or `force` says so. A tick that changes
 // nothing ends at the first check, before anything is laid out or made.
 void PaintWidget(Widget& w, bool force = false) {
-    const Palette& c = PaletteFor(w.root);
+    const bloom::Look& look = LookOf(DarkOn(w.root));
     if (w.icons.empty() || w.show != g_prefs.show) {
         w.icons.clear();  // their handlers first
         w.row.Children().Clear();
@@ -1976,7 +1696,7 @@ void PaintWidget(Widget& w, bool force = false) {
         w.shown.assign(w.icons.size(), -1);
         force = true;
     }
-    bool all = force || w.style != g_prefs.icon || w.palette != &c;
+    bool all = force || w.style != g_prefs.icon || w.look != &look;
     bool any = all;
     for (size_t i = 0; !any && i < w.icons.size(); i++) any = w.shown[i] != PercentOf(w.icons[i].meter);
     if (!any) return;
@@ -1986,14 +1706,15 @@ void PaintWidget(Widget& w, bool force = false) {
     if (grid != w.grid) all = true;
     w.grid = grid;
     w.style = g_prefs.icon;
-    w.palette = &c;
+    w.look = &look;
     for (size_t i = 0; i < w.icons.size(); i++) {
         int percent = PercentOf(w.icons[i].meter);
         if (!all && w.shown[i] == percent) continue;
-        w.icons[i].Paint(percent, g_prefs.icon, c);
+        uint32_t color = MeterColor(look, percent);
+        w.icons[i].Paint(percent, g_prefs.icon, color, bloom::OnAccent(look, color));
         w.shown[i] = percent;
     }
-    if (all) w.root.Background(SharedBrush(HoverFill(w)));
+    if (all) PaintPlate(w, look);
     ShowTip(w);
 }
 
@@ -2006,7 +1727,7 @@ void HoverWidget(Widget& w, bool hover) {
         PaintWidget(w, true);
         return;
     }
-    w.root.Background(SharedBrush(HoverFill(w)));
+    PaintPlate(w, LookOf(DarkOn(w.root)));
     PaintWidget(w);
     ShowTip(w);
 }
@@ -2027,9 +1748,8 @@ std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
     w->root.Name(kWidgetName);
     w->root.Padding({5, 4, 5, 4});
     w->root.Margin({2, 0, 2, 0});
-    w->root.CornerRadius({6, 6, 6, 6});
     w->root.VerticalAlignment(wux::VerticalAlignment::Center);
-    w->root.Background(Brush(0));
+    w->root.Background(ui::Brush(0));
     w->row = wuxc::StackPanel();
     w->row.Orientation(wuxc::Orientation::Horizontal);
     // Two icons stand as far apart as two tray icons: the 15 between the brightness add-on's
@@ -2038,18 +1758,20 @@ std::unique_ptr<Widget> BuildWidget(HWND taskbar) {
     w->root.Children().Append(w->row);
     Widget* raw = w.get();
     auto& h = w->handlers;
-    Hold(h, w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, true); }));
-    Hold(h, w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, false); }));
-    Hold(h, w->root.Tapped(winrt::auto_revoke, [raw](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
+    ui::Keep(h, w->root.PointerEntered(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, true); }));
+    ui::Keep(h, w->root.PointerExited(winrt::auto_revoke, [raw](auto&&, auto&&) { HoverWidget(*raw, false); }));
+    ui::Keep(h, w->root.Tapped(winrt::auto_revoke, [raw](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
         args.Handled(true);
         TogglePanel(*raw);
     }));
-    Hold(h, w->root.RightTapped(winrt::auto_revoke, [](auto&&, wux::Input::RightTappedRoutedEventArgs const& args) {
+    ui::Keep(h, w->root.RightTapped(winrt::auto_revoke, [](auto&&, wux::Input::RightTappedRoutedEventArgs const& args) {
         args.Handled(true);
         SwitchMeter();
     }));
-    Hold(h, w->root.ContextRequested(winrt::auto_revoke,
-                                     [](auto&&, wux::Input::ContextRequestedEventArgs const& args) { args.Handled(true); }));
+    ui::Keep(
+        h, w->root.ContextRequested(winrt::auto_revoke, [](auto&&, wux::Input::ContextRequestedEventArgs const& args) {
+            args.Handled(true);
+        }));
     return w;
 }
 
@@ -2148,719 +1870,219 @@ void PublishFigures(bool gone = false) {
     g_figures = primary ? value : 0;
 }
 
-
 // ============================================================================
-// Parts: Bloom-style buttons, segments, keys, switch, number box, panels
+// Parts of the window that only this add-on has; the rest are bloom_xaml.h's
 // ============================================================================
 
-constexpr double kInner = 326;  // the window's 348 less its border and padding
+constexpr PCWSTR kGlyphSettings = L"\uE713", kGlyphList = L"\uE71D", kGlyphLock = L"\uE72E", kGlyphShield = L"\uEA18",
+                 kGlyphClose = L"\uE711", kGlyphAdd = L"\uE710", kGlyphSearch = L"\uE721", kGlyphCheck = L"\uE73E",
+                 kGlyphWarn = L"\uE7BA";
 
-const Palette* g_c = &kDark;  // the palette the open window is drawn with
+ui::Handlers g_keep;  // the open page's
 
-constexpr PCWSTR kGlyphSettings = L"\uE713",
-                 kGlyphBack = L"\uE72B",
-                 kGlyphPower = L"\uE7E8",
-                 kGlyphLock = L"\uE72E",
-                 kGlyphShield = L"\uEA18",
-                 kGlyphClose = L"\uE711",
-                 kGlyphAdd = L"\uE710",
-                 kGlyphSearch = L"\uE721",
-                 kGlyphCheck = L"\uE73E",
-                 kGlyphChevron = L"\uE76C",
-                 kGlyphWarn = L"\uE7BA",
-                 kGlyphAuto = L"\uE916",
-                 kGlyphBlock = L"\uE8F8";
-
-wuxc::TextBlock Text(const std::wstring& s, double size, uint32_t color, int weight = 400) {
-    wuxc::TextBlock t;
-    t.Text(s);
-    t.FontFamily(wuxm::FontFamily(kFont));
-    t.FontSize(size);
-    t.Foreground(Brush(color));
-    if (weight != 400) t.FontWeight(Weight(weight));
-    t.TextTrimming(wux::TextTrimming::CharacterEllipsis);
-    t.VerticalAlignment(wux::VerticalAlignment::Center);
-    return t;
+// Drops `handlers` once the event that is being handled, which can be one of theirs, has
+// finished.
+void LetGo(ui::Handlers& handlers) {
+    if (handlers.empty()) return;
+    auto old = std::make_shared<ui::Handlers>(std::move(handlers));
+    handlers.clear();
+    if (!g_thread.Post([old] { old->clear(); })) old->clear();
 }
 
-wuxc::TextBlock Wrapped(const std::wstring& s, double size, uint32_t color) {
-    auto t = Text(s, size, color);
-    t.TextWrapping(wux::TextWrapping::Wrap);
-    t.TextTrimming(wux::TextTrimming::None);
-    return t;
+wux::Visibility Shown(bool v) {
+    return v ? wux::Visibility::Visible : wux::Visibility::Collapsed;
 }
 
-// A glyph from Segoe Fluent Icons (Segoe MDL2 Assets on older systems).
-wuxc::TextBlock Glyph(PCWSTR glyph, double size, uint32_t color) {
-    wuxc::TextBlock t;
-    t.Text(glyph);
-    t.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-    t.FontSize(size);
-    t.Foreground(Brush(color));
-    t.VerticalAlignment(wux::VerticalAlignment::Center);
-    t.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    return t;
-}
-
-// The clean button's mark: two four-pointed stars.
-wux::FrameworkElement Sparkle(uint32_t color) {
+// A memory module as an outline, for the head.
+wux::FrameworkElement ModuleIcon(double size, uint32_t ink) {
+    constexpr double kLine = 1.7;
     wuxc::Canvas canvas;
-    canvas.Width(14);
-    canvas.Height(14);
-    canvas.VerticalAlignment(wux::VerticalAlignment::Center);
-    auto star = [&](double cx, double cy, double r, double in) {
-        wuxs::Polygon polygon;
-        wuxm::PointCollection points;
-        for (int i = 0; i < 8; i++) {
-            double a = i * 3.14159265358979 / 4 - 3.14159265358979 / 2, d = i % 2 ? in : r;
-            points.Append({float(cx + d * cos(a)), float(cy + d * sin(a))});
-        }
-        polygon.Points(points);
-        polygon.Fill(Brush(color));
-        canvas.Children().Append(polygon);
+    canvas.Width(24);
+    canvas.Height(24);
+    wuxs::Rectangle body;
+    body.Width(18 + kLine);
+    body.Height(9 + kLine);
+    body.RadiusX(2.6);
+    body.RadiusY(2.6);
+    body.Stroke(ui::Brush(ink));
+    body.StrokeThickness(kLine);
+    wuxc::Canvas::SetLeft(body, 3 - kLine / 2);
+    wuxc::Canvas::SetTop(body, 7 - kLine / 2);
+    canvas.Children().Append(body);
+    auto stroke = [&](double x, double top, double bottom) {
+        wuxs::Line line;
+        line.X1(x);
+        line.X2(x);
+        line.Y1(top);
+        line.Y2(bottom);
+        line.Stroke(ui::Brush(ink));
+        line.StrokeThickness(kLine);
+        line.StrokeStartLineCap(wuxm::PenLineCap::Round);
+        line.StrokeEndLineCap(wuxm::PenLineCap::Round);
+        canvas.Children().Append(line);
     };
-    star(5.5, 5.5, 5.2, 1.2);
-    star(11, 11, 2.8, 0.7);
-    return canvas;
-}
-
-wuxc::Border Box(double radius, uint32_t background) {
-    wuxc::Border b;
-    b.CornerRadius({radius, radius, radius, radius});
-    b.Background(Brush(background));
-    return b;
-}
-
-// ---- the Dew look's faces -----------------------------------------------------------
-
-// `def` in the default look, `dew` in the Dew look.
-double Pick(const Palette& c, double def, double dew) {
-    return c.dew ? dew : def;
-}
-
-wux::Thickness Pick(const Palette& c, wux::Thickness def, wux::Thickness dew) {
-    return c.dew ? dew : def;
-}
-
-// The corner of a control `height` tall: `def` in the default look; in the Dew look a
-// capsule's up to kDewCapsuleMax and a module's above it.
-double ControlRadius(const Palette& c, double def, double height) {
-    return !c.dew ? def : height <= kDewCapsuleMax ? height / 2 : kDewModule;
-}
-
-// The window's content width: 326, or in the Dew look what its glass leaves kDewGap inside
-// the line and the rim.
-double Inner(const Palette& c) {
-    return c.dew ? 348 - 2 * (1 + kDewGap) : kInner;
-}
-
-// A brush that runs down an element through `stops` (place 0 to 1, colour).
-wuxm::Brush Downward(std::initializer_list<std::pair<double, uint32_t>> stops) {
-    wuxm::LinearGradientBrush brush;
-    brush.StartPoint({0, 0});
-    brush.EndPoint({0, 1});
-    for (auto [place, argb] : stops) {
-        wuxm::GradientStop stop;
-        stop.Offset(place);
-        stop.Color(Brush(argb).Color());
-        brush.GradientStops().Append(stop);
-    }
-    return brush;
-}
-
-// Makes `face` a face of the Dew look: `fill` with a 1 px line along its top (`top`: a
-// light on a raised face, a shade over a well) and along its bottom (`low`, none by
-// default), the fill reaching under both.
-void Face(const wuxc::Border& face, uint32_t fill, uint32_t top, uint32_t low = 0) {
-    face.Background(Brush(fill));
-    face.BorderThickness({0, 1, 0, 1});
-    face.BorderBrush(Downward({{0, top}, {0.5, top}, {0.5, low}, {1, low}}));
-    face.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-}
-
-// A panel's box: w5, radius 12. In the Dew look a module, raised on the glass.
-wuxc::Border ModuleBox(const Palette& c) {
-    auto box = Box(12, Ink(c, 5));
-    if (c.dew) Face(box, c.dew->mod, c.dew->lift);
+    for (double x : {6.0, 10.0, 14.0, 18.0}) stroke(x, 16, 19);
+    for (double x : {8.0, 12.0, 16.0}) stroke(x, 10.5, 13);
+    wuxc::Viewbox box;
+    box.Width(size);
+    box.Height(size);
+    box.Child(canvas);
     return box;
 }
 
-// A list on the page: as it is, or in the Dew look inside a module with its rows kDewGap in.
-wux::UIElement Listed(const Palette& c, const wux::UIElement& list) {
-    if (!c.dew) return list;
-    auto box = ModuleBox(c);
-    box.Padding({kDewGap, kDewGap - 1, kDewGap, kDewGap - 1});
-    box.MinHeight(52);
-    box.Child(list);
-    return box;
-}
-
-wuxc::StackPanel HStack(double spacing) {
-    wuxc::StackPanel s;
-    s.Orientation(wuxc::Orientation::Horizontal);
-    s.Spacing(spacing);
-    return s;
-}
-
-wuxc::StackPanel VStack(double spacing) {
-    wuxc::StackPanel s;
-    s.Spacing(spacing);
-    return s;
-}
-
-wux::GridLength Px(double v) {
-    return {v, wux::GridUnitType::Pixel};
-}
-
-// Columns: > 0 pixels, 0 auto, < 0 star.
-wuxc::Grid Columns(std::initializer_list<double> widths, double spacing) {
-    wuxc::Grid g;
-    g.ColumnSpacing(spacing);
-    for (double w : widths) {
-        wuxc::ColumnDefinition col;
-        col.Width(w > 0 ? Px(w) : w == 0 ? wux::GridLengthHelper::Auto() : wux::GridLength{-w, wux::GridUnitType::Star});
-        g.ColumnDefinitions().Append(col);
-    }
-    return g;
-}
-
-template <class E>
-E InColumn(E e, int column) {
-    wuxc::Grid::SetColumn(e, column);
-    return e;
-}
-
-// Handlers of the window's elements, revoked when the page is rebuilt or the window
-// closes: a handler holding its own element would otherwise keep it alive for good.
-Handlers g_keep;
-
-template <class R>
-void Keep(R&& revoker) {
-    Hold(g_keep, std::forward<R>(revoker));
-}
-
-// Drops the page's handlers once the event that asked for it has finished.
-void ReleaseHandlers() {
-    if (g_keep.empty()) return;
-    auto old = std::make_shared<std::vector<std::shared_ptr<void>>>(std::move(g_keep));
-    g_keep.clear();
-    if (!Post([old] { old->clear(); })) old->clear();
-}
-
-template <class E, class F>
-void OnClick(const E& e, F&& action) {
-    Keep(e.Tapped(winrt::auto_revoke, [action = std::forward<F>(action)](auto&&, wux::Input::TappedRoutedEventArgs const& args) {
-        args.Handled(true);
-        action();
-    }));
-}
-
-template <class E, class In, class Out>
-void OnHover(const E& e, In&& enter, Out&& leave) {
-    Keep(e.PointerEntered(winrt::auto_revoke, [enter = std::forward<In>(enter)](auto&&, auto&&) { enter(); }));
-    Keep(e.PointerExited(winrt::auto_revoke, [leave = std::forward<Out>(leave)](auto&&, auto&&) { leave(); }));
-}
-
-// ---- buttons ------------------------------------------------------------------------
-
-enum class Kind { kSolid, kGhost, kOutline, kDanger };
-
-struct Button {
-    wuxc::Border root{nullptr};
-    wuxc::TextBlock glyph{nullptr}, label{nullptr};
-};
-
-// Height 32 (28 small), radius 8. An empty label makes a 28 square icon button. In the Dew
-// look a capsule, raised unless it is a ghost; an outlined one is raised like a solid one.
-Button MakeButton(Kind kind, PCWSTR glyph, const std::wstring& label, bool small, std::function<void()> action) {
-    const Palette& c = *g_c;
-    const DewInk* dew = c.dew;
-    if (dew && kind == Kind::kOutline) kind = Kind::kSolid;
-    Button b;
-    bool iconOnly = label.empty();
-    double height = iconOnly || small ? 28 : 32, side = (small ? 10.0 : 12.0) + Pick(c, 0, 2);
-    b.root = Box(ControlRadius(c, 8, height), 0);
-    b.root.Height(height);
-    if (iconOnly) b.root.Width(28);
-    else b.root.Padding({side, 0, side, 0});
-    uint32_t text = kind == Kind::kGhost ? c.muted : kind == Kind::kDanger ? (dew ? kOnSel : 0xFFFFFFFF) : c.fg;
-    uint32_t bg = kind == Kind::kSolid ? c.btn : kind == Kind::kDanger ? c.dangerBtn : 0;
-    uint32_t hover = kind == Kind::kSolid ? c.btnHover : kind == Kind::kDanger ? c.dangerBtn : Ink(c, 8);
-    b.root.Background(Brush(bg));
-    if (dew) {
-        if (kind == Kind::kDanger) Face(b.root, bg, dew->selTop, dew->selLow);
-        else if (kind == Kind::kSolid)
-            Face(b.root, bg, dew->lift, small ? dew->smallLow : 0);
-    } else if (kind == Kind::kOutline || (kind == Kind::kSolid && &c == &kLight)) {
-        b.root.BorderThickness({1, 1, 1, 1});
-        b.root.BorderBrush(Brush(Ink(c, kind == Kind::kOutline ? 25 : 10)));
-    }
-    auto content = HStack(6);
-    content.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    content.VerticalAlignment(wux::VerticalAlignment::Center);
-    if (glyph) {
-        b.glyph = Glyph(glyph, small ? 12 : 14, text);
-        content.Children().Append(b.glyph);
-    }
-    if (!iconOnly) {
-        b.label = Text(label, small ? 12 : 13, text, 500);
-        content.Children().Append(b.label);
-    }
-    b.root.Child(content);
-    auto root = b.root;
-    auto parts = b;
-    OnHover(
-        b.root,
-        [root, parts, hover, kind, cp = &c] {
-            root.Background(Brush(hover));
-            if (kind == Kind::kDanger) root.Opacity(0.9);
-            if (kind == Kind::kGhost) {
-                if (parts.glyph) parts.glyph.Foreground(Brush(cp->fg));
-                if (parts.label) parts.label.Foreground(Brush(cp->fg));
-            }
-        },
-        [root, parts, bg, text] {
-            root.Background(Brush(bg));
-            root.Opacity(1);
-            if (parts.glyph) parts.glyph.Foreground(Brush(text));
-            if (parts.label) parts.label.Foreground(Brush(text));
-        });
-    OnClick(b.root, std::move(action));
-    return b;
-}
-
-// ---- segments -------------------------------------------------------------------------
-
-struct Segment {
-    struct State {
-        std::vector<wuxc::Border> items;
-        std::vector<wuxc::TextBlock> labels;
-        int on = 0;
-    };
-    std::shared_ptr<State> s;
-    wuxc::Border root{nullptr};
-
-    void Select(int index) {
-        const Palette& c = *g_c;
-        s->on = index;
-        for (size_t i = 0; i < s->items.size(); i++) {
-            bool sel = int(i) == index;
-            s->items[i].Background(Brush(sel ? (c.dew ? c.dew->segOn : Ink(c, 15)) : 0));
-            if (c.dew) {  // the chosen item stands over a shade along its bottom
-                uint32_t shade = sel ? c.dew->onShade : 0;
-                s->items[i].BorderBrush(Downward({{0, 0}, {0.5, 0}, {0.5, shade}, {1, shade}}));
-            }
-            s->labels[i].Foreground(Brush(sel ? c.fg : Quiet(c)));
-        }
-    }
-
-    // An item that is not the chosen one: faint, or in the Dew look a step quieter than the words.
-    static uint32_t Quiet(const Palette& c) {
-        return c.dew ? c.muted : c.faint;
-    }
-};
-
-// w5 track, radius 8, 2 inside; items radius 6, 12 px 500. `fill` spreads the items evenly.
-// In the Dew look the track is a capsule well and the chosen item a lighter capsule in it.
-Segment MakeSegment(std::initializer_list<std::wstring> names, bool fill, double height, int on,
-                    std::function<void(int)> picked) {
-    const Palette& c = *g_c;
-    Segment seg;
-    seg.s = std::make_shared<Segment::State>();
-    seg.root = Box(ControlRadius(c, 8, height + 4), Ink(c, 5));
-    seg.root.Padding({2, 2, 2, 2});
-    if (c.dew) {
-        Face(seg.root, c.dew->seg, c.dew->wellShade);
-        seg.root.Padding({2, 1, 2, 1});  // with the face's two lines, 2 as before
-    }
-    wuxc::Grid row;
-    row.ColumnSpacing(2);
-    int i = 0;
-    for (auto& name : names) {
-        wuxc::ColumnDefinition col;
-        col.Width(fill ? wux::GridLength{1, wux::GridUnitType::Star} : wux::GridLengthHelper::Auto());
-        row.ColumnDefinitions().Append(col);
-        auto item = Box(ControlRadius(c, 6, height), 0);
-        item.Height(height);
-        item.Padding({Pick(c, 10, 14), 0, Pick(c, 10, 14), 0});
-        if (c.dew) Face(item, 0, 0);  // the chosen one's shade is set by Select
-        auto label = Text(name, 12, c.faint, 500);
-        label.HorizontalAlignment(wux::HorizontalAlignment::Center);
-        item.Child(label);
-        wuxc::Grid::SetColumn(item, i);
-        row.Children().Append(item);
-        seg.s->items.push_back(item);
-        seg.s->labels.push_back(label);
-        auto state = seg.s;
-        OnHover(
-            item, [label, cp = &c] { label.Foreground(Brush(cp->fg)); },
-            [label, state, i, cp = &c] { label.Foreground(Brush(state->on == i ? cp->fg : Segment::Quiet(*cp))); });
-        OnClick(item, [seg, i, picked] {
-            auto copy = seg;
-            copy.Select(i);
-            picked(i);
-        });
-        i++;
-    }
-    seg.root.Child(row);
-    seg.Select(on);
-    return seg;
-}
-
-// ---- keys: on = filled with a check, off = outline only ---------------------------
-// In the Dew look a capsule: raised while off, the chosen fill under kOnSel words while on.
-
-wuxc::Border MakeKey(const std::wstring& label, bool on, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    auto key = Box(ControlRadius(c, 8, 28), 0);
-    key.Height(28);
-    auto content = HStack(6);
-    content.VerticalAlignment(wux::VerticalAlignment::Center);
-    auto check = Glyph(kGlyphCheck, 11, c.fg);
-    auto text = Text(label, 12, c.faint, 500);
-    content.Children().Append(check);
-    content.Children().Append(text);
-    key.Child(content);
-    auto state = std::make_shared<bool>(on);
-    auto paint = [key, check, text, state, cp = &c] {
-        bool v = *state;
-        if (const DewInk* dew = cp->dew) {
-            Face(key, v ? dew->sel : cp->btn, v ? dew->selTop : dew->lift, v ? dew->selLow : 0);
-            check.Foreground(Brush(kOnSel));
-        } else {
-            key.Background(Brush(v ? cp->btn : 0));
-            key.BorderThickness({1, 1, 1, 1});
-            key.BorderBrush(Brush(v ? (cp == &kLight ? Ink(*cp, 10) : 0) : Ink(*cp, 15)));
-        }
-        key.Padding({v ? 9.0 : 12.0, 0, 12, 0});
-        check.Visibility(v ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-        text.Foreground(Brush(cp->dew ? (v ? kOnSel : cp->fg) : v ? cp->fg : cp->faint));
-    };
-    paint();
-    OnHover(
-        key, [key, state, cp = &c] { if (!*state) key.Background(Brush(cp->dew ? cp->btnHover : Ink(*cp, 5))); },
-        [paint] { paint(); });
-    OnClick(key, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return key;
-}
-
-// ---- the switch: 40 x 22, lit line inside and a lit knob when on ------------------
-
-// The Dew look's switch: a 38 x 22 capsule, the accent while on, and a round knob that
-// crosses it over its own shade. On an accent too close to the knob, the knob takes the
-// accent's ink (knobOn).
-wuxc::Border DewSwitch(bool on, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    auto track = Box(11, 0);
-    track.Width(38);
-    track.Height(22);
-    wuxc::Canvas canvas;
-    wuxs::Ellipse shade, knob;
-    for (auto* e : {&shade, &knob}) {
-        e->Width(18);
-        e->Height(18);
-        canvas.Children().Append(*e);
-    }
-    shade.Fill(Brush(c.dew->knobShade));
-    wuxc::Canvas::SetTop(shade, 3);
-    wuxc::Canvas::SetTop(knob, 2);
-    track.Child(canvas);
-    auto state = std::make_shared<bool>(on);
-    auto paint = [track, shade, knob, state, cp = &c] {
-        bool v = *state;
-        track.Background(Brush(v ? cp->accent : cp->dew->off));
-        knob.Fill(Brush(v ? cp->dew->knobOn : cp->dew->knob));
-        for (auto& e : {shade, knob}) wuxc::Canvas::SetLeft(e, v ? 18 : 2);
-    };
-    paint();
-    OnClick(track, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return track;
-}
-
-wuxc::Border MakeSwitch(bool on, std::function<void(bool)> changed) {
-    const Palette& c = *g_c;
-    if (c.dew) return DewSwitch(on, std::move(changed));
-    auto track = Box(11, 0);
-    track.Width(40);
-    track.Height(22);
-    track.BorderThickness({1, 1, 1, 1});
-    wuxc::Canvas canvas;
-    wuxs::Rectangle glowLine, line;
-    for (auto* r : {&glowLine, &line}) {
-        r->Fill(Brush(r == &line ? c.accent : WithAlpha(c.accent, 0x40)));
-        r->RadiusX(1);
-        r->RadiusY(1);
-        canvas.Children().Append(*r);
-    }
-    line.Height(2);
-    wuxc::Canvas::SetLeft(line, 6);
-    wuxc::Canvas::SetTop(line, 9);
-    glowLine.Height(6);
-    wuxc::Canvas::SetLeft(glowLine, 4);
-    wuxc::Canvas::SetTop(glowLine, 7);
-    wuxs::Ellipse halo, knob;
-    halo.Width(22);
-    halo.Height(22);
-    halo.Fill(Brush(WithAlpha(c.accent, 0x30)));
-    halo.IsHitTestVisible(false);
-    knob.Width(14);
-    knob.Height(14);
-    knob.StrokeThickness(1.5);
-    wuxc::Canvas::SetTop(halo, -1);
-    wuxc::Canvas::SetTop(knob, 3);
-    canvas.Children().Append(halo);
-    canvas.Children().Append(knob);
-    track.Child(canvas);
-    auto state = std::make_shared<bool>(on);
-    auto paint = [track, line, glowLine, halo, knob, state, cp = &c] {
-        bool v = *state;
-        track.BorderBrush(Brush(Ink(*cp, v ? 15 : 25)));
-        line.Width(v ? 18 : 0);
-        glowLine.Width(v ? 22 : 0);
-        halo.Visibility(v ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-        wuxc::Canvas::SetLeft(halo, v ? 17 : -1);
-        wuxc::Canvas::SetLeft(knob, v ? 21 : 3);
-        knob.Fill(Brush(v ? cp->accent : 0));
-        knob.Stroke(Brush(v ? cp->accent : cp->faint));
-    };
-    paint();
-    OnClick(track, [state, paint, changed] {
-        *state = !*state;
-        paint();
-        changed(*state);
-    });
-    return track;
-}
-
-// ---- the number box: press to type, the wheel over it steps by 1 --------------------------
-
-void StyleTextBox(const wuxc::TextBox& box, const Palette& c) {
-    box.FontFamily(wuxm::FontFamily(kFont));
-    box.FontSize(12);
-    box.Padding({0, 0, 0, 0});
-    box.MinWidth(0);
-    box.MinHeight(0);
-    box.BorderThickness({0, 0, 0, 0});
-    box.VerticalAlignment(wux::VerticalAlignment::Center);
-    box.IsSpellCheckEnabled(false);
-    auto res = box.Resources();
-    for (auto [key, argb] : std::initializer_list<std::pair<PCWSTR, uint32_t>>{
-             {L"TextControlBackground", 0}, {L"TextControlBackgroundPointerOver", 0},
-             {L"TextControlBackgroundFocused", 0}, {L"TextControlBorderBrush", 0},
-             {L"TextControlBorderBrushPointerOver", 0}, {L"TextControlBorderBrushFocused", 0},
-             {L"TextControlForeground", c.fg}, {L"TextControlForegroundPointerOver", c.fg},
-             {L"TextControlForegroundFocused", c.fg}, {L"TextControlPlaceholderForeground", c.faint},
-             {L"TextControlPlaceholderForegroundPointerOver", c.faint},
-             {L"TextControlPlaceholderForegroundFocused", c.faint}, {L"TextControlSelectionHighlightColor", c.accent}})
-        res.Insert(box_value(key), Brush(argb));
-    res.Insert(box_value(L"TextControlThemeMinHeight"), box_value(0.0));
-    res.Insert(box_value(L"TextControlThemeMinWidth"), box_value(0.0));
-    res.Insert(box_value(L"TextControlThemePadding"), XamlBox(wux::Thickness{0, 0, 0, 0}));
-    res.Insert(box_value(L"TextControlBorderThemeThickness"), XamlBox(wux::Thickness{0, 0, 0, 0}));
-}
-
-// w8 field, height 28, radius 8: the number, then its unit in the faint colour. In the Dew
-// look a capsule well, sunk like a segment's ground: a place to type in, not one to press.
-wuxc::Border NumberBox(int value, int lo, int hi, PCWSTR unit, std::function<void(int)> changed) {
-    const Palette& c = *g_c;
-    auto field = Box(ControlRadius(c, 8, 28), Ink(c, 8));
-    field.Height(28);
-    field.Padding({Pick(c, 10, 12), 0, Pick(c, 10, 12), 0});
-    if (c.dew) {
-        Face(field, c.dew->seg, c.dew->wellShade);
-    } else {
-        field.BorderThickness({1, 1, 1, 1});
-        field.BorderBrush(Brush(0));
-    }
-    auto row = HStack(3);
-    row.VerticalAlignment(wux::VerticalAlignment::Center);
-    wuxc::TextBox box;
-    StyleTextBox(box, c);
-    int digits = hi >= 1000 ? 4 : hi >= 100 ? 3 : 2;
-    box.Width(7.0 * digits);
-    box.TextAlignment(wux::TextAlignment::Right);
-    box.InputScope([] {
-        wux::Input::InputScope scope;
-        wux::Input::InputScopeName name;
-        name.NameValue(wux::Input::InputScopeNameValue::Number);
-        scope.Names().Append(name);
-        return scope;
-    }());
-    box.Text(std::to_wstring(value));
-    row.Children().Append(box);
-    row.Children().Append(Text(unit, 12, c.faint));
-    field.Child(row);
-    auto current = std::make_shared<int>(value);
-    auto set = [box, current, lo, hi, changed](int v) {
-        v = std::clamp(v, lo, hi);
-        box.Text(std::to_wstring(v));
-        if (v == *current) return;
-        *current = v;
-        changed(v);
-    };
-    auto commit = [box, current, set] {
-        std::wstring text(box.Text());
-        wchar_t* end = nullptr;
-        long v = wcstol(text.c_str(), &end, 10);
-        set(end && end != text.c_str() ? int(v) : *current);
-    };
-    if (c.dew)
-        OnHover(
-            field, [field, cp = &c] { field.Background(Brush(cp->dew->thin)); },
-            [field, cp = &c] { field.Background(Brush(cp->dew->seg)); });
-    else
-        OnHover(
-            field, [field, cp = &c] { field.BorderBrush(Brush(Ink(*cp, 25))); }, [field] { field.BorderBrush(Brush(0)); });
-    OnClick(field, [box] {
-        box.Focus(wux::FocusState::Programmatic);
-        box.SelectAll();
-    });
-    Keep(box.GotFocus(winrt::auto_revoke, [box](auto&&, auto&&) { box.SelectAll(); }));
-    Keep(box.LostFocus(winrt::auto_revoke, [commit](auto&&, auto&&) { commit(); }));
-    Keep(box.KeyDown(winrt::auto_revoke, [commit](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
-        if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
-            args.Handled(true);
-            commit();
-        }
-    }));
-    Keep(field.PointerWheelChanged(winrt::auto_revoke, [field, current, set](auto&&, wux::Input::PointerRoutedEventArgs const& args) {
-        args.Handled(true);
-        int delta = args.GetCurrentPoint(field).Properties().MouseWheelDelta();
-        if (delta) set(*current + (delta > 0 ? 1 : -1));
-    }));
-    return field;
-}
-
-// ---- panels, rows, section heads ----------------------------------------------------------
-
-// A w5 panel, radius 12; its rows are parted by a w5 line. In the Dew look a module, the
-// line between its rows 12 in from its sides.
-wuxc::Border PanelOf(const std::vector<wux::FrameworkElement>& rows) {
-    const Palette& c = *g_c;
-    auto panel = ModuleBox(c);
-    auto stack = VStack(0);
-    for (size_t i = 0; i < rows.size(); i++) {
-        wuxc::Border wrap;
-        if (i && c.dew) {
-            wuxs::Rectangle line;
-            line.Height(1);
-            line.Margin({12, 0, 12, 0});
-            line.Fill(Brush(c.dew->div));
-            stack.Children().Append(line);
-        } else if (i) {
-            wrap.BorderThickness({0, 1, 0, 0});
-            wrap.BorderBrush(Brush(Ink(c, 5)));
-        }
-        wrap.Child(rows[i]);
-        stack.Children().Append(wrap);
-    }
-    panel.Child(stack);
-    return panel;
-}
-
-// Title (13, 500) with a quieter line under it, then controls at the right.
-wuxc::Grid OptionRow(const wux::FrameworkElement& lead, const std::wstring& title, const std::wstring& sub,
-                     const std::vector<wux::FrameworkElement>& right) {
-    const Palette& c = *g_c;
-    wuxc::Grid g;
-    g.ColumnSpacing(12);
-    g.Padding({12, 8, 12, 8});
-    g.MinHeight(48);
-    int column = 0;
-    auto add = [&](const wux::FrameworkElement& e, bool star) {
-        wuxc::ColumnDefinition col;
-        col.Width(star ? wux::GridLength{1, wux::GridUnitType::Star} : wux::GridLengthHelper::Auto());
-        g.ColumnDefinitions().Append(col);
-        e.VerticalAlignment(wux::VerticalAlignment::Center);
-        wuxc::Grid::SetColumn(e, column++);
-        g.Children().Append(e);
-    };
-    if (lead) add(lead, false);
-    auto texts = VStack(1);
-    texts.Children().Append(Text(title, 13, c.fg, 500));
-    if (!sub.empty()) texts.Children().Append(Wrapped(sub, 12, c.faint));
-    add(texts, true);
-    for (auto& e : right) add(e, false);
-    return g;
-}
-
-wuxc::Grid SectionHead(const std::wstring& title, const std::wstring& end = {}) {
-    const Palette& c = *g_c;
-    auto g = Columns({-1, 0}, 8);
-    g.Margin(Pick(c, {2, 16, 2, 6}, {12, 12, 12, 7}));
-    g.Children().Append(Text(title, 12, c.muted, 600));
-    if (!end.empty()) g.Children().Append(InColumn(Text(end, 12, c.faint), 1));
-    return g;
-}
-
-wuxc::TextBlock Help(const std::wstring& s) {
-    auto t = Wrapped(s, 12, g_c->faint);
-    t.Margin(Pick(*g_c, {2, 6, 2, 0}, {12, 6, 12, 0}));
-    return t;
-}
-
-struct Bar {
-    wuxc::Grid track{nullptr};
-    wuxc::Border fill{nullptr};
-    double width = 0;
-    void Set(double fraction, uint32_t color) {
-        fill.Width(std::max(0.0, width * std::clamp(fraction, 0.0, 1.0)));
-        fill.Background(Brush(color));
-    }
-};
-
-// A w8 track (4 px, or 2 px thin) with the accent fill.
-Bar MakeBar(double width, double height) {
-    Bar bar;
-    bar.width = width;
-    bar.track = wuxc::Grid();
-    bar.track.Width(width);
-    bar.track.Height(height);
-    bar.track.CornerRadius({height / 2, height / 2, height / 2, height / 2});
-    bar.track.Background(Brush(g_c->dew ? g_c->dew->thin : Ink(*g_c, 8)));
-    bar.track.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    bar.fill = wuxc::Border();
-    bar.fill.HorizontalAlignment(wux::HorizontalAlignment::Left);
-    bar.fill.CornerRadius({height / 2, height / 2, height / 2, height / 2});
-    bar.track.Children().Append(bar.fill);
-    return bar;
-}
-
-// A program's tile: its icon once loaded, else the first letter.
+// A program's icon once loaded, else its first letter, on a plane as an app's icon has it.
 struct Tile {
     wuxc::Border root{nullptr};
     wuxc::Image image{nullptr};
     wuxc::TextBlock letter{nullptr};
 };
 
-Tile MakeTile(double size, double radius, const std::wstring& name) {
-    const Palette& c = *g_c;
+Tile MakeTile(const bloom::Look& look, double size, const std::wstring& name) {
     Tile t;
-    t.root = Box(radius, Ink(c, 8));
+    t.root = ui::Box(look.app * size, look.raised);
     t.root.Width(size);
     t.root.Height(size);
+    t.root.VerticalAlignment(wux::VerticalAlignment::Center);
     wuxc::Grid inside;
-    t.letter = Text(name.empty() ? L"?" : std::wstring(1, towupper(name[0])), size > 24 ? 12 : 11, c.fg, 600);
+    t.letter = ui::Text(name.empty() ? L"?" : std::wstring(1, towupper(name[0])), look.type.name);
     t.letter.HorizontalAlignment(wux::HorizontalAlignment::Center);
     t.image = wuxc::Image();
-    t.image.Width(size - 8);
-    t.image.Height(size - 8);
+    t.image.Width(24);
+    t.image.Height(24);
     inside.Children().Append(t.letter);
     inside.Children().Append(t.image);
     t.root.Child(inside);
     return t;
 }
 
+void ShowIcon(const Tile& t, const wuxm::ImageSource& source) {
+    t.image.Source(source);
+    t.letter.Visibility(wux::Visibility::Collapsed);
+}
+
+// Independent cleanup areas: unlike an icon toggle these need a label and a check.
+wuxc::Primitives::ToggleButton AreaKey(const bloom::Look& look,
+                                       const std::wstring& label,
+                                       bool on,
+                                       std::function<void(bool)> changed) {
+    double height = look.size.button, corner = bloom::Corner(look, float(height));
+    auto plate = ui::MakePlate({}, corner, -height, height);
+    auto check = ui::Glyph(kGlyphCheck, 12, look.text);
+    auto row = ui::HStack(6);
+    row.Margin({11, 0, 13, 0});
+    row.Children().Append(check);
+    row.Children().Append(ui::Text(label, look.type.key));
+    wuxc::Grid all;
+    all.Children().Append(plate.root);
+    all.Children().Append(row);
+    auto key = ui::impl::Plain<wuxc::Primitives::ToggleButton>(g_keep, look, all, corner);
+    key.IsThreeState(false);
+    key.IsChecked(on);
+    wux::Automation::AutomationProperties::SetName(key, label);
+    auto weak = winrt::make_weak(key);
+    auto fills = [weak, &look] {
+        auto button = weak.get();
+        bool lit = button && button.IsChecked() && button.IsChecked().Value();
+        auto over = bloom::Flat(lit ? look.tileOnHover : look.plane1);
+        return ui::Fills{bloom::Flat(lit ? look.tileOn : look.tile), over, bloom::Further(look, over)};
+    };
+    auto paint = [weak, check, plate, fills] {
+        if (auto button = weak.get()) {
+            check.Visibility(Shown(button.IsChecked() && button.IsChecked().Value()));
+            plate.Paint(button.IsPointerOver() ? fills().over : fills().rest);
+        }
+    };
+    ui::Answer(g_keep, key, plate, fills);
+    ui::OnProperty(g_keep, key, wuxc::Primitives::ToggleButton::IsCheckedProperty(), paint);
+    ui::OnClick(g_keep, key, [weak, changed] {
+        if (auto button = weak.get()) changed(button.IsChecked() && button.IsChecked().Value());
+    });
+    paint();
+    return key;
+}
+
+// A field to search in on the bare panel, `height` tall: `changed` gets the lower-cased words as they are typed.
+// `focus` puts the caret in it once it is on screen.
+wuxc::Grid SearchField(const bloom::Look& look,
+                       const bloom::Tones& tones,
+                       double height,
+                       const std::wstring& words,
+                       std::function<void(const std::wstring&)> changed,
+                       bool focus = false) {
+    auto plate = ui::MakePlate(look.field, bloom::Corner(look, float(height)), -60, height);
+    auto row = ui::Columns({0, -1}, 8);
+    row.Margin({12, 0, 12, 0});
+    row.Children().Append(ui::Glyph(kGlyphSearch, 13, look.quiet));
+    wuxc::TextBox box;
+    ui::BareTextBox(box, look, tones, 13);
+    box.PlaceholderForeground(ui::Brush(look.quiet));
+    box.PlaceholderText(T(L"찾기", L"Search"));
+    wux::Automation::AutomationProperties::SetName(box, box.PlaceholderText());
+    box.Text(words);
+    ui::Keep(g_keep, box.TextChanged(winrt::auto_revoke,
+                                     [box, changed](auto&&, auto&&) { changed(Lower(std::wstring(box.Text()))); }));
+    if (focus)
+        ui::Keep(g_keep,
+                 box.Loaded(winrt::auto_revoke, [box](auto&&, auto&&) { box.Focus(wux::FocusState::Programmatic); }));
+    row.Children().Append(ui::InColumn(box, 1));
+    plate.root.Children().Append(row);
+    ui::OnClick(g_keep, plate.root, [box] { box.Focus(wux::FocusState::Programmatic); });
+    return plate.root;
+}
+
+// A quiet position marker, not a second target over the buttons. Scrolling still belongs to the viewer.
+wuxc::Grid WithMarker(const bloom::Look& look, const wuxc::ScrollViewer& scroll) {
+    scroll.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Hidden);
+    auto thumb = ui::Box(1.5, look.faint);
+    thumb.Width(3);
+    thumb.Height(0);
+    thumb.IsHitTestVisible(false);
+    thumb.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    thumb.VerticalAlignment(wux::VerticalAlignment::Top);
+    wuxm::TranslateTransform place;
+    thumb.RenderTransform(place);
+    auto hover = std::make_shared<bool>(false);
+    auto update = [weak = winrt::make_weak(scroll), thumb, place, hover] {
+        auto view = weak.get();
+        if (!view) return;
+        double high = view.ViewportHeight(), past = view.ScrollableHeight();
+        if (!*hover || high <= 0 || past <= 0) return thumb.Height(0);
+        double size = std::min(high, std::max(18.0, high * high / (high + past)));
+        thumb.Height(size);
+        place.Y((high - size) * std::clamp(view.VerticalOffset() / past, 0.0, 1.0));
+    };
+    ui::OnHover(
+        g_keep, scroll,
+        [hover, update] {
+            *hover = true;
+            update();
+        },
+        [hover, update] {
+            *hover = false;
+            update();
+        });
+    ui::Keep(g_keep, scroll.ViewChanged(winrt::auto_revoke, [update](auto&&, auto&&) { update(); }));
+    ui::Keep(g_keep, scroll.SizeChanged(winrt::auto_revoke, [update](auto&&, auto&&) { update(); }));
+    wuxc::Grid both;
+    both.Children().Append(scroll);
+    both.Children().Append(thumb);
+    return both;
+}
+
+// Rows of a Grid, each as tall as what is in it; `rest`, counted from 0, takes what is left.
+void SetRows(const wuxc::Grid& grid, std::initializer_list<wux::FrameworkElement> rows, int rest) {
+    int i = 0;
+    for (auto& row : rows) {
+        wuxc::RowDefinition line;
+        line.Height(i == rest ? wux::GridLength{1, wux::GridUnitType::Star} : wux::GridLengthHelper::Auto());
+        grid.RowDefinitions().Append(line);
+        wuxc::Grid::SetRow(row, i++);
+        grid.Children().Append(row);
+    }
+}
+
 // ============================================================================
-// The window: [clean | programs] tabs and the settings, as a flyout under the widget
+// The window: the clean page, the programs, the settings and the program picker
 // ============================================================================
 
 enum class Page { kClean, kPrograms, kSettings, kPick };
@@ -2869,51 +2091,85 @@ enum class Page { kClean, kPrograms, kSettings, kPick };
 // longer what was drawn.
 struct RowLook {
     std::wstring name, cpuText, memText;
-    size_t count = 0;  // how many processes the row stands for
-    bool sortCpu = false, hot = false, confirm = false, hover = false, locked = false, busy = false, hung = false,
+    size_t count = 0, asked = 0;  // how many processes the row stands for, and how many its question
+    bool sortCpu = false, hot = false, hover = false, focused = false, locked = false, busy = false, hung = false,
          admin = false;
     bool operator==(const RowLook&) const = default;
 };
 
 struct Row {
-    std::wstring key;  // lower-case file name
+    std::wstring key;  // ProgramKey
     std::wstring name, path;
     std::vector<KillTarget> targets;
+    std::vector<KillTarget> asked;  // the ones its open question is about; empty while none is open
     uint64_t mem = 0;
     double cpu = -1;
     bool locked = false, admin = false, hung = false, iconAsked = false;
-    bool hover = false, confirm = false, busy = false;
+    bool hover = false, focused = false, busy = false;
     std::optional<RowLook> painted;  // as PaintRow drew it last
-    double barFraction = -1;         // as SetRowBar set the bar last; -1: not yet
-    uint32_t barColor = 0;
     wuxc::Border root{nullptr};  // holds the line, or the question once "end" is pressed
     wuxc::Grid line{nullptr};
-    wuxc::Border ask{nullptr};
-    Tile tile, askTile;
-    wuxc::TextBlock title{nullptr}, cpuText{nullptr}, memText{nullptr}, askText{nullptr}, yesText{nullptr};
+    Tile tile;
+    wuxc::TextBlock title{nullptr}, cpuText{nullptr}, memText{nullptr}, lock{nullptr};
     wuxc::StackPanel badges{nullptr};
-    Bar bar;
-    Button kill;
-    wuxc::TextBlock lock{nullptr};
+    ui::Button kill;
+    // The confirmation is only made when first shown.
+    wuxc::Button cancel{nullptr}, confirm{nullptr};
+    wuxc::Grid ask{nullptr};
+    Tile askTile;
+    wuxc::TextBlock askText{nullptr}, yesText{nullptr};
+    ui::Handlers handlers;  // of all of these
+
+    ~Row() { LetGo(handlers); }
+};
+
+// The words of the memory figure: the percent, and at its right end the CPU's use while the
+// figure is pointed at, else a warning over the danger line.
+struct FigureWords {
+    wuxc::TextBlock number{nullptr}, unit{nullptr}, cpu{nullptr}, alert{nullptr};
+};
+
+// One reading of the running programs. The processes of one file are one program; another file
+// of the same name in another folder is another one.
+struct Program {
+    std::wstring file, path;  // `path` is empty when Windows does not tell it
+    std::vector<KillTarget> targets;
+    uint64_t mem = 0;
+    double cpu = 0;
+    bool cpuKnown = true, admin = false, hung = false;
+};
+struct Reading {
+    std::map<std::wstring, Program> programs;  // by ProgramKey
+    size_t processes = 0;
 };
 
 struct PanelState {
     HWND taskbar = nullptr;
-    const Palette* c = &kDark;
+    const bloom::Look* look = nullptr;
+    const bloom::Tones* tones = nullptr;
     wuxc::Flyout flyout{nullptr};
     wuxc::Border bubble{nullptr}, headHost{nullptr}, pageHost{nullptr};
     Page page = Page::kClean;
+    double room = INFINITY;  // the tallest the window may be on its monitor
     // clean page
-    wuxc::TextBlock hero{nullptr}, heroSub{nullptr}, commitText{nullptr}, cacheText{nullptr};
-    wuxc::TextBlock cpuHero{nullptr};  // the Dew look's processor module
-    wuxc::TextBlock result{nullptr}, resultMark{nullptr}, autoEnd{nullptr}, exclEnd{nullptr}, noticeText{nullptr};
-    Button cleanButton;
-    wuxc::Border notice{nullptr};
-    Bar big, commitBar, cacheBar, cpuBar;
+    FigureWords words;          // null while another page is shown
+    ui::Meter meter;            // the figure with its gauge
+    ui::Meter commitMeter;      // the commit with its own
+    double share = -1;          // what the gauge shows; below 0 before the first
+    std::optional<bool> alert;  // drawn over the danger line; none before the first
+    bool cpuShown = false;
+    wuxc::ContentControl figure{nullptr}, details{nullptr};
+    wuxc::TextBlock usage{nullptr}, commit{nullptr}, cache{nullptr};
+    wuxc::Grid cacheLine{nullptr};
+    wuxc::TextBlock detailsTip{nullptr};  // whose words change while it is open
+    std::wstring figureName;
+    wux::FrameworkElement notice{nullptr};
+    wuxc::TextBlock noticeText{nullptr}, last{nullptr}, autoLine{nullptr};
+    ui::Button cleanButton;
     // programs page
     wuxc::StackPanel list{nullptr};
-    wuxc::TextBlock foot{nullptr}, toast{nullptr}, colCpu{nullptr}, colMem{nullptr};
-    wuxc::Border toastBox{nullptr};
+    wuxc::TextBlock foot{nullptr}, none{nullptr}, toast{nullptr}, toastMark{nullptr}, colMem{nullptr};
+    wuxc::Grid toastBox{nullptr};
     std::wstring filter;
     std::map<std::wstring, std::unique_ptr<Row>> rows;
     std::vector<std::wstring> order;
@@ -2921,10 +2177,20 @@ struct PanelState {
     std::unordered_map<DWORD, std::pair<uint64_t, uint64_t>> lastCpu;  // pid -> (created, cpu time)
     uint64_t lastCpuAt = 0;
     std::unordered_map<std::wstring, double> tickCpu;  // key -> CPU % at the last tick, -1 when not known yet
-    std::unordered_map<std::wstring, std::pair<std::wstring, std::wstring>> known;  // key -> (path, name)
-    std::unordered_map<uint64_t, bool> admin;  // (pid ^ created) -> needs admin
-    bloom::DewShade shade;                     // the Dew look's shadows, while the flyout is open
-    Handlers flyoutHandlers;  // revoked first, while the flyout is still held
+    std::unordered_map<std::wstring, std::wstring> known;  // key -> the program's own name
+    struct Seen {
+        uint64_t created;
+        bool admin;  // needs admin to end
+        std::wstring path;
+    };
+    std::unordered_map<DWORD, Seen> seen;  // pid -> what is asked of a process once
+    // the picker
+    std::map<std::wstring, std::wstring> running;  // lower-case file name -> file name, as the page was opened
+    // Revoked before Hide: Closed comes after it, by when an unload may have freed the handler.
+    wuxc::Primitives::FlyoutBase::Opened_revoker opened;
+    wuxc::Primitives::FlyoutBase::Closing_revoker closing;
+    wuxc::Primitives::FlyoutBase::Closed_revoker closed;
+    bloom::DewShade shade;  // the window's shadows, while the flyout is open
 };
 std::unique_ptr<PanelState> g_panel;
 
@@ -2935,10 +2201,12 @@ uint64_t g_panelClosedAt = 0;
 // The last program ending's result, shown on the programs page until the window closes. One
 // that comes in while it is closed (a UAC prompt takes the focus) shows the next time it opens.
 std::wstring g_toastText;
+bool g_toastDone = false;  // it ended
 
 void ShowPage(Page page);
-void RefreshClean();
+void RefreshClean(bool move = false);
 void RefreshPrograms(bool tick = false);
+void DrawPrograms(Reading& reading);
 void DropIconJobs();
 
 std::wstring BaseName(const std::wstring& file) {
@@ -2948,517 +2216,641 @@ std::wstring BaseName(const std::wstring& file) {
     return s;
 }
 
-// ---- clean page -------------------------------------------------------------------
+// What tells one program from another: its whole path, or its file name when the path is not
+// known, in lower case.
+std::wstring ProgramKey(const std::wstring& path, const std::wstring& file) {
+    return Lower(path.empty() ? file : path);
+}
 
-std::wstring Ago(uint64_t at) {
-    uint64_t now = NowFiletime();
-    uint64_t minutes = now > at ? (now - at) / (10'000'000ull * 60) : 0;
-    if (minutes < 1) return T(L"방금", L"Just now");
-    if (minutes < 60) return Format(T(L"%llu분 전", L"%llum ago"), minutes);
-    if (minutes < 60 * 24) return Format(T(L"%llu시간 전", L"%lluh ago"), minutes / 60);
-    return Format(T(L"%llu일 전", L"%llud ago"), minutes / (60 * 24));
+// The program's own name, once its icon has been read, else its file's.
+std::wstring NameOf(const std::wstring& key, const std::wstring& file) {
+    auto known = g_panel->known.find(key);
+    return known == g_panel->known.end() ? BaseName(file) : known->second;
+}
+
+// The name for all programs whose file is called `file`, which an exclusion holds for: their own
+// where the ones read so far share it, else the file's.
+std::wstring NameOfAll(const std::wstring& file) {
+    std::wstring end = L"\\" + Lower(file), name;
+    for (auto& [key, own] : g_panel->known) {
+        if (!(L"\\" + key).ends_with(end)) continue;
+        if (!name.empty() && name != own) return BaseName(file);
+        name = own;
+    }
+    return name.empty() ? BaseName(file) : name;
+}
+
+// The pages other than the clean one: the panel's outer height.
+constexpr double kTall = 560;
+
+// ---- what the clean page says -----------------------------------------------------
+
+// The local time of a FILETIME, which counts in UTC.
+SYSTEMTIME LocalTime(uint64_t at) {
+    FILETIME time{DWORD(at), DWORD(at >> 32)};
+    SYSTEMTIME utc{}, local{};
+    FileTimeToSystemTime(&time, &utc);
+    SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local);
+    return local;
+}
+
+// When memory was last cleaned and how much that freed: the time of day, with the date when it
+// was not today.
+std::wstring LastLine() {
+    if (!g_prefs.lastCleanAt) return T(L"아직 정리하지 않음", L"Not cleaned yet");
+    SYSTEMTIME at = LocalTime(g_prefs.lastCleanAt), now = LocalTime(NowFiletime());
+    std::wstring time = Format(L"%d:%02d", at.wHour, at.wMinute), freed = Bytes(g_prefs.lastFreed);
+    if (at.wYear == now.wYear && at.wMonth == now.wMonth && at.wDay == now.wDay)
+        return g_korean ? time + L"에 " + freed + L" 비움" : L"Freed " + freed + L" at " + time;
+    static constexpr PCWSTR kMonths[] = {L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+                                         L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
+    return g_korean ? Format(L"%d월 %d일 %s에 %s 비움", at.wMonth, at.wDay, time.c_str(), freed.c_str())
+                    : Format(L"Freed %s on %s %d at %s", freed.c_str(), kMonths[(at.wMonth + 11) % 12], at.wDay,
+                             time.c_str());
+}
+
+// When it cleans by itself; empty while it does not.
+std::wstring AutoLine() {
+    if (g_prefs.autoPercentOn && g_prefs.autoIntervalOn)
+        return Format(T(L"%d%%를 넘거나 %d분마다 자동 정리", L"Auto over %d%% or every %d min"), g_prefs.autoPercent,
+                      g_prefs.autoMinutes);
+    if (g_prefs.autoPercentOn)
+        return Format(T(L"%d%%를 넘으면 자동 정리", L"Auto cleanup over %d%%"), g_prefs.autoPercent);
+    if (g_prefs.autoIntervalOn)
+        return Format(T(L"%d분마다 자동 정리", L"Auto cleanup every %d min"), g_prefs.autoMinutes);
+    return {};
+}
+
+std::wstring UsageLine() {
+    return Format(L"%s / %s GB", Gb(g_mem.used).c_str(), Gb(g_mem.total).c_str());
+}
+
+std::wstring CommitAmount() {
+    return Format(L"%s / %s GB", Gb(g_mem.commit).c_str(), Gb(g_mem.commitLimit).c_str());
+}
+
+PCWSTR CommitLabel() {
+    return T(L"커밋", L"Committed");
+}
+
+PCWSTR CacheLabel() {
+    return T(L"시스템 캐시", L"System cache");
+}
+
+std::wstring DetailsTip() {
+    return std::wstring(T(L"커밋 (페이지 파일 포함)", L"Committed (incl. page file)")) + L" " + CommitAmount() + L"\n" +
+           CacheLabel() + L" " + Bytes(g_mem.cache);
 }
 
 void InstallHelper(bool remove) {
     if (g_helperBusy.exchange(true)) return;
-    Worker([remove] {
+    bool started = Worker([remove] {
         RunElevated(remove ? L"--uninstall" : L"--install");
         g_helper = HelperState::kUnknown;
         CheckHelper();
         g_helperBusy = false;
-        Post([] {
+        g_thread.Post([] {
             if (g_panel) ShowPage(g_panel->page);
         });
     });
+    if (!started) g_helperBusy = false;
 }
 
-// The top of the clean page: the memory in use as a big percent, what that is in GB beside
-// it, and its bar.
-void BuildHero(const wuxc::StackPanel& page) {
-    auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto hero = HStack(10);
-    hero.Margin({2, 16, 2, 8});
-    p.hero = Text(L"", 26, c.fg, 500);
-    p.hero.TextTrimming(wux::TextTrimming::None);
-    p.hero.VerticalAlignment(wux::VerticalAlignment::Bottom);
-    p.heroSub = Text(L"", 12, c.muted);
-    p.heroSub.VerticalAlignment(wux::VerticalAlignment::Bottom);
-    p.heroSub.Margin({0, 0, 0, 3});
-    hero.Children().Append(p.hero);
-    hero.Children().Append(p.heroSub);
-    page.Children().Append(hero);
-    p.big = MakeBar(kInner - 4, 4);
-    p.big.track.Margin({2, 0, 2, 0});
-    page.Children().Append(p.big.track);
+// ---- the clean page ---------------------------------------------------------------
+
+// The CPU's use shows while the pointer is on the memory figure, or the keyboard is.
+void ShowCpu(bool shown) {
+    if (!g_panel || g_panel->cpuShown == shown) return;
+    g_panel->cpuShown = shown;
+    RefreshClean();
 }
 
-// The same in the Dew look: memory and the processor as two modules side by side, each a
-// big percent over its bar; memory's GB stand beside its name.
-void BuildTiles(const wuxc::StackPanel& page) {
+// The size of the system cache shows while the pointer is on the commit, in the place of its gauge.
+void ShowCache(bool shown) {
+    if (!g_panel || !g_panel->cacheLine) return;
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    constexpr double kPad = 12;
-    double width = (Inner(c) - kDewGap) / 2;
-    auto tiles = Columns({-1, -1}, kDewGap);
-    auto tile = [&](const std::wstring& name, wuxc::TextBlock& percent, wuxc::TextBlock* beside, Bar& bar, int column) {
-        auto box = ModuleBox(c);
-        box.Padding({kPad, 7, kPad, 10});
-        auto stack = VStack(0);
-        auto head = Columns({-1, 0}, 8);
-        head.Children().Append(Text(name, 12, c.muted));
-        if (beside) {
-            *beside = Text(L"", 12, c.faint);
-            head.Children().Append(InColumn(*beside, 1));
-        }
-        stack.Children().Append(head);
-        percent = Text(L"", 26, c.fg);
-        percent.TextTrimming(wux::TextTrimming::None);
-        percent.Margin({0, 3, 0, 0});
-        stack.Children().Append(percent);
-        bar = MakeBar(width - 2 * kPad, 4);
-        bar.track.Margin({0, 7, 0, 0});
-        stack.Children().Append(bar.track);
-        box.Child(stack);
-        tiles.Children().Append(InColumn(box, column));
+    p.cacheLine.Visibility(Shown(shown));
+    p.commitMeter.bar.root.Opacity(shown ? 0 : 1);  // which keeps its height
+}
+
+// Keyboard focus and hover each reveal the additional reading, even if the other one leaves.
+wuxc::ContentControl FigureStop(const bloom::Look& look, const wuxc::Panel& content, bool cache) {
+    content.Background(ui::Brush(0));
+    wuxc::ContentControl stop;
+    stop.HorizontalAlignment(wux::HorizontalAlignment::Stretch);
+    stop.HorizontalContentAlignment(wux::HorizontalAlignment::Stretch);
+    stop.IsTabStop(true);
+    ui::FocusRing(stop, look, look.corner.row, 4);
+    stop.Content(content);
+    auto weak = winrt::make_weak(stop);
+    auto hover = std::make_shared<bool>(false);
+    auto update = [weak, cache, hover] {
+        auto control = weak.get();
+        if (!control || !g_panel || control != (cache ? g_panel->details : g_panel->figure)) return;
+        bool show = *hover || control.FocusState() == wux::FocusState::Keyboard;
+        if (cache)
+            ShowCache(show);
+        else
+            ShowCpu(show);
     };
-    tile(T(L"메모리", L"Memory"), p.hero, &p.heroSub, p.big, 0);
-    tile(L"CPU", p.cpuHero, nullptr, p.cpuBar, 1);
-    page.Children().Append(tiles);
+    ui::OnHover(
+        g_keep, stop,
+        [hover, update] {
+            *hover = true;
+            update();
+        },
+        [hover, update] {
+            *hover = false;
+            update();
+        });
+    ui::Keep(g_keep, stop.GotFocus(winrt::auto_revoke, [update](auto&&, auto&&) { update(); }));
+    ui::Keep(g_keep, stop.LostFocus(winrt::auto_revoke, [update](auto&&, auto&&) { update(); }));
+    ui::Keep(g_keep, stop.KeyDown(winrt::auto_revoke, [cache](auto&&, wux::Input::KeyRoutedEventArgs const& args) {
+        using winrt::Windows::System::VirtualKey;
+        if (!g_panel || (args.Key() != VirtualKey::Space && args.Key() != VirtualKey::Enter)) return;
+        args.Handled(true);
+        if (cache && g_panel->cacheLine)
+            ShowCache(g_panel->cacheLine.Visibility() != wux::Visibility::Visible);
+        else if (!cache)
+            ShowCpu(!g_panel->cpuShown);
+    }));
+    return stop;
 }
 
-wux::UIElement BuildClean() {
+// The second line takes the place of the short ruler without moving the rest of the window.
+wuxc::ContentControl AddCommit(const bloom::Look& look, const bloom::Tones& tones) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(0);
-
-    if (c.dew) BuildTiles(page);
-    else BuildHero(page);
-
-    auto metric = [&](PCWSTR label, wuxc::TextBlock& value, Bar& bar) {
-        auto box = VStack(6);
-        box.Padding({12, 10, 12, 10});
-        auto head = Columns({-1, 0}, 8);
-        head.Children().Append(Text(label, 12, c.muted));
-        value = Text(L"", 12, c.fg, 500);
-        head.Children().Append(InColumn(value, 1));
-        box.Children().Append(head);
-        bar = MakeBar(Inner(c) - 24, 2);
-        box.Children().Append(bar.track);
-        return box;
+    constexpr double kLine = 18, kGap = 6, kShort = 6, kTallStroke = 10;
+    auto line = [&](PCWSTR label, wuxc::TextBlock& amount) {
+        auto row = ui::Columns({-1, 0}, 8);
+        row.Height(kLine);
+        row.VerticalAlignment(wux::VerticalAlignment::Top);
+        row.Children().Append(ui::Text(label, look.type.note));
+        amount = ui::Text(L"", look.type.amount);
+        row.Children().Append(ui::InColumn(amount, 1));
+        return row;
     };
-    auto metrics = PanelOf({metric(T(L"커밋 (페이지 파일 포함)", L"Committed (incl. page file)"), p.commitText, p.commitBar),
-                            metric(T(L"시스템 캐시", L"System cache"), p.cacheText, p.cacheBar)});
-    metrics.Margin({0, Pick(c, 14, kDewGap), 0, 0});
-    page.Children().Append(metrics);
+    p.commitMeter = {wuxc::Grid(), ui::MakeLevel(look, tones.accent, kTallStroke)};
+    auto& bar = p.commitMeter.bar;
+    if (bar.ruler)
+        for (auto& stroke : bar.ruler->all)
+            if (stroke.Height() < kTallStroke) stroke.Height(kShort);
+    bar.root.Margin({0, kLine + kGap, 0, 0});
+    bar.root.VerticalAlignment(wux::VerticalAlignment::Top);
+    p.cacheLine = line(CacheLabel(), p.cache);
+    p.cacheLine.Margin({0, kLine, 0, 0});
+    auto root = p.commitMeter.root;
+    root.Height(2 * kLine);
+    root.Children().Append(line(CommitLabel(), p.commit));
+    root.Children().Append(bar.root);
+    root.Children().Append(p.cacheLine);
+    ShowCache(false);
+    return FigureStop(look, root, true);
+}
 
-    // Without the helper only part of it runs: say so, with the way to get the rest.
-    p.notice = ModuleBox(c);
-    p.notice.Margin({0, Pick(c, 8, kDewGap), 0, 0});
-    p.notice.Padding({12, 10, 10, 10});
-    auto noticeRow = Columns({0, -1, 0}, 10);
-    noticeRow.Children().Append(Glyph(kGlyphShield, 14, c.muted));
-    p.noticeText = Wrapped(L"", 12, c.muted);
-    noticeRow.Children().Append(InColumn(p.noticeText, 1));
-    auto install = MakeButton(Kind::kSolid, nullptr, T(L"설치", L"Install"), true, [] { InstallHelper(false); });
+// The percent, at its right end what that is in GB, its gauge, and under it the commit.
+wux::FrameworkElement AddFigure(const bloom::Look& look, const bloom::Tones& tones) {
+    auto& p = *g_panel;
+    const auto& type = look.type.figure;
+    auto& w = p.words;
+    w.number = ui::Figure(L"", type);
+    w.unit = ui::Unit(L"%", look.type.unit, type.size);
+    w.cpu = ui::Unit(L"", look.type.aside, type.size);
+    w.alert = ui::Glyph(kGlyphWarn, look.size.icon, look.danger.mark);
+    p.usage = ui::Unit(L"", look.type.aside, type.size);
+    auto left = ui::HStack(3);
+    left.Height(type.size);
+    left.VerticalAlignment(wux::VerticalAlignment::Center);
+    left.Children().Append(w.number);
+    left.Children().Append(w.unit);
+    auto right = ui::HStack(8);
+    right.Height(type.size);
+    right.VerticalAlignment(wux::VerticalAlignment::Center);
+    right.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    for (auto& part : {w.alert, w.cpu, p.usage}) right.Children().Append(part);
+    auto row = ui::Columns({0, -1}, 8);
+    row.Children().Append(left);
+    row.Children().Append(ui::InColumn(right, 1));
+    p.meter = ui::MakeMeter(look, tones.accent, row, look.size.figureRow);
+    p.figure = FigureStop(look, p.meter.root, false);
+    p.details = AddCommit(look, tones);
+    auto both = ui::VStack(look.size.underHead);
+    both.Children().Append(p.figure);
+    both.Children().Append(p.details);
+    return both;
+}
+
+// Without the helper only part is cleaned: said over the button, with the way to get the rest.
+void AddNotice(const wuxc::StackPanel& page, const bloom::Look& look, const bloom::Tones& tones) {
+    auto& p = *g_panel;
+    auto note = ui::MakePlate({.fill = bloom::Flat(look.raised)}, look.corner.card, -60, -40);
+    auto row = ui::Columns({0, -1, 0}, 9);
+    row.Margin({12, 12, 12, 12});
+    row.Children().Append(ui::Glyph(kGlyphShield, look.size.icon, look.warn.mark));
+    p.noticeText = ui::Wrapped(L"", look.type.note.size, look.dim);
+    row.Children().Append(ui::InColumn(p.noticeText, 1));
+    auto install = ui::MakeButton(
+        g_keep, look, tones, ui::Kind::kPlain, L"", T(L"설치", L"Install"), [] { InstallHelper(false); },
+        look.size.button);
     install.root.VerticalAlignment(wux::VerticalAlignment::Center);
-    noticeRow.Children().Append(InColumn(install.root, 2));
-    p.notice.Child(noticeRow);
-    page.Children().Append(p.notice);
-
-    p.cleanButton = MakeButton(Kind::kSolid, nullptr, T(L"지금 정리", L"Clean Now"), false, [] {
-        if (g_cleaning) return;
-        StartClean(g_prefs.areas);
-        RefreshClean();
-    });
-    if (auto content = p.cleanButton.root.Child().try_as<wuxc::StackPanel>()) content.Children().InsertAt(0, Sparkle(c.fg));
-    if (c.dew) {  // the window's main button: 40 tall, so a module's corner rather than a capsule's
-        p.cleanButton.root.Height(40);
-        p.cleanButton.root.CornerRadius({kDewModule, kDewModule, kDewModule, kDewModule});
-    }
-    p.cleanButton.root.Margin({0, Pick(c, 12, kDewGap), 0, 0});
-    page.Children().Append(p.cleanButton.root);
-
-    auto result = HStack(6);
-    result.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    result.Margin({0, 8, 0, 0});
-    p.resultMark = Glyph(kGlyphCheck, 12, c.ok);
-    p.result = Text(L"", 12, c.faint);
-    result.Children().Append(p.resultMark);
-    result.Children().Append(p.result);
-    page.Children().Append(result);
-
-    wuxc::Border links;
-    if (c.dew) {  // a module of their own, its rows kDewGap in
-        links = ModuleBox(c);
-        links.Margin({0, 8, 0, 0});
-        links.Padding({kDewGap, kDewGap - 1, kDewGap, kDewGap - 1});
-    } else {
-        links.Margin({0, 12, 0, 0});
-        links.Padding({0, 6, 0, 0});
-        links.BorderThickness({0, 1, 0, 0});
-        links.BorderBrush(Brush(Ink(c, 8)));
-    }
-    auto linkStack = VStack(0);
-    auto link = [&](PCWSTR glyph, PCWSTR label, wuxc::TextBlock& end) {
-        auto row = Box(8, 0);
-        row.Height(32);
-        row.Padding({8, 0, 8, 0});
-        auto g = Columns({0, -1, 0}, 10);
-        g.Children().Append(Glyph(glyph, 14, c.muted));
-        g.Children().Append(InColumn(Text(label, 13, c.fg), 1));
-        auto right = HStack(6);
-        end = Text(L"", 12, c.faint);
-        right.Children().Append(end);
-        right.Children().Append(Glyph(kGlyphChevron, 10, c.faint));
-        g.Children().Append(InColumn(right, 2));
-        row.Child(g);
-        OnHover(row, [row, cp = &c] { row.Background(Brush(Ink(*cp, 8))); }, [row] { row.Background(Brush(0)); });
-        OnClick(row, [] { ShowPage(Page::kSettings); });
-        linkStack.Children().Append(row);
-    };
-    link(kGlyphAuto, T(L"자동 정리", L"Auto cleanup"), p.autoEnd);
-    link(kGlyphBlock, T(L"예외 프로그램", L"Excluded programs"), p.exclEnd);
-    links.Child(linkStack);
-    page.Children().Append(links);
-    return page;
+    row.Children().Append(ui::InColumn(install.root, 2));
+    note.root.Children().Append(row);
+    note.root.Margin({0, 0, 0, 12});
+    p.notice = note.root;
+    page.Children().Append(note.root);
 }
 
-// A big percent: the number, a smaller and quieter % after it, and when `alert` a warning
-// mark before it, all in the danger colour.
-void ShowPercent(const wuxc::TextBlock& text, int percent, bool alert, const Palette& c) {
-    text.Inlines().Clear();
-    if (alert) {
-        wux::Documents::Run mark;
-        mark.Text(std::wstring(kGlyphWarn) + L" ");
-        mark.FontFamily(wuxm::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-        mark.FontSize(18);
-        text.Inlines().Append(mark);
-    }
-    wux::Documents::Run number, unit;
-    number.Text(std::to_wstring(percent));
-    unit.Text(L"%");
-    unit.FontSize(15);
-    unit.Foreground(Brush(c.muted));
-    text.Inlines().Append(number);
-    text.Inlines().Append(unit);
-    text.Foreground(Brush(alert ? c.dangerText : c.fg));
-    text.FontWeight(Weight(alert ? 600 : c.dew ? 400 : 500));
-}
-
-void RefreshClean() {
-    if (!g_panel || g_panel->page != Page::kClean || !g_panel->hero) return;
+wux::FrameworkElement BuildClean(const bloom::Look& look, const bloom::Tones& tones) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    const Mem& m = g_mem;
-    bool alert = m.percent >= kDangerPercent;
-    ShowPercent(p.hero, g_percent, alert, c);
-    p.heroSub.Text(c.dew ? Format(L"%s / %s GB", Gb(m.used).c_str(), Gb(m.total).c_str())
-                         : Format(T(L"%s GB / %s GB 사용 중", L"%s GB / %s GB in use"), Gb(m.used).c_str(),
-                                  Gb(m.total).c_str()));
-    p.big.Set(m.percent / 100, BarColor(c, m.percent));
-    if (p.cpuHero) {
-        ShowPercent(p.cpuHero, g_cpu, false, c);
-        p.cpuBar.Set(g_cpu / 100.0, c.accent);
+    auto above = AddFigure(look, tones);
+    ui::SetTip(look, p.details, DetailsTip());
+    p.detailsTip = wuxc::ToolTipService::GetToolTip(p.details).as<wuxc::ToolTip>().Content().as<wuxc::TextBlock>();
+
+    const ui::Kind kind = look.calm ? ui::Kind::kPlain : ui::Kind::kMain;
+    auto below = ui::VStack(0);
+    AddNotice(below, look, tones);
+    p.cleanButton = ui::MakeButton(
+        g_keep, look, tones, kind, L"", T(L"지금 정리", L"Clean Now"),
+        [] {
+            if (g_cleaning) return;
+            StartClean(g_prefs.areas);
+            RefreshClean();
+        },
+        look.size.main);
+    below.Children().Append(p.cleanButton.root);
+    p.last = ui::Text(L"", look.type.note);
+    p.last.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    p.last.Margin({0, look.size.apart, 0, 0});
+    below.Children().Append(p.last);
+    p.autoLine = ui::Wrapped(L"", look.type.note);
+    p.autoLine.TextAlignment(wux::TextAlignment::Center);
+    p.autoLine.Margin({0, 3, 0, 0});
+    below.Children().Append(p.autoLine);
+    return ui::Groups(look, {{.content = above}, {.content = below, .flush = true}});
+}
+
+// The memory figure as g_mem, g_percent and g_cpu have it. `move`: come there from what was
+// shown, after a cleaning.
+void RefreshFigure(bool move) {
+    auto& p = *g_panel;
+    const bloom::Look& look = *p.look;
+    auto& w = p.words;
+    bool alert = g_percent >= kDangerPercent;
+    w.number.Text(std::to_wstring(g_percent));
+    w.cpu.Text(Format(L"CPU %d%%", g_cpu));
+    w.cpu.Visibility(Shown(p.cpuShown));
+    w.alert.Visibility(Shown(alert && !p.cpuShown));
+    if (p.alert != alert) {
+        p.alert = alert;
+        w.number.Foreground(ui::Brush(alert ? look.danger.word : look.type.figure.ink));
+        ui::Weigh(w.number, alert ? 600 : look.type.figure.weight);
+        p.meter.bar.Paint(alert ? look.danger.mark : p.tones->accent);
     }
-    double commit = m.commitLimit ? double(m.commit) / double(m.commitLimit) : 0;
-    p.commitText.Text(Format(L"%s / %s GB", Gb(m.commit).c_str(), Gb(m.commitLimit).c_str()));
-    p.commitBar.Set(commit, c.accent);
-    p.cacheText.Text(Bytes(m.cache));
-    p.cacheBar.Set(m.total ? double(m.cache) / double(m.total) : 0, c.accent);
-    p.notice.Visibility(g_helper == HelperState::kMissing || g_helper == HelperState::kOld ? wux::Visibility::Visible
-                                                                                            : wux::Visibility::Collapsed);
-    p.noticeText.Text(g_helper == HelperState::kOld
-                          ? T(L"관리자 도우미를 다시 설치해야 합니다.", L"The administrator helper needs to be reinstalled.")
-                          : T(L"관리자 도우미가 없어 내 프로그램의 작업 집합만 비웁니다.",
-                              L"Without the administrator helper, only working sets of your own apps are cleaned."));
-    p.cleanButton.label.Text(g_cleaning ? T(L"정리 중…", L"Cleaning…") : T(L"지금 정리", L"Clean Now"));
-    p.cleanButton.root.Opacity(g_cleaning ? 0.6 : 1.0);
-    bool cleaned = g_prefs.lastCleanAt != 0;
-    p.resultMark.Visibility(cleaned ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-    p.result.Text(cleaned ? Format(T(L"%s 정리 · %s 비움", L"Cleaned %s · Freed %s"), Ago(g_prefs.lastCleanAt).c_str(),
-                                   Bytes(g_prefs.lastFreed).c_str())
-                          : std::wstring(T(L"아직 정리하지 않음", L"Not cleaned yet")));
-    if (g_prefs.autoPercentOn)
-        p.autoEnd.Text(Format(T(L"%d %% 넘으면", L"Over %d%%"), g_prefs.autoPercent));
-    else if (g_prefs.autoIntervalOn)
-        p.autoEnd.Text(Format(T(L"%d분마다", L"Every %dm"), g_prefs.autoMinutes));
+    double from = std::exchange(p.share, g_mem.percent / 100);
+    if (move && from >= 0)
+        p.meter.bar.Move(from, p.share);
     else
-        p.autoEnd.Text(T(L"꺼짐", L"Off"));
-    p.exclEnd.Text(g_prefs.exclude.empty() ? std::wstring(T(L"없음", L"None"))
-                                           : Format(T(L"%d개", L"%d"), int(g_prefs.exclude.size())));
+        p.meter.bar.Set(p.share);
+}
+
+void RefreshClean(bool move) {
+    if (!g_panel || !g_panel->words.number) return;
+    auto& p = *g_panel;
+    RefreshFigure(move);
+    auto say = [](const wuxc::TextBlock& text, const std::wstring& words) {
+        if (words != text.Text()) text.Text(words);
+    };
+    auto usage = UsageLine();
+    bool usedChanged = usage != p.usage.Text();
+    if (usedChanged) p.usage.Text(usage);
+    say(p.commit, CommitAmount());
+    say(p.cache, Bytes(g_mem.cache));
+    p.commitMeter.bar.Set(g_mem.commitLimit ? double(g_mem.commit) / double(g_mem.commitLimit) : 0);
+    using wux::Automation::AutomationProperties;
+    std::wstring info = DetailsTip();
+    if (info != p.detailsTip.Text() || p.figureName.empty()) {
+        say(p.detailsTip, info);
+        AutomationProperties::SetName(p.details, std::wstring(CommitLabel()) + L" " + CommitAmount());
+        AutomationProperties::SetHelpText(p.details, info);
+    }
+    std::wstring name = Format(T(L"메모리 %d%%, CPU %d%%", L"Memory %d%%, CPU %d%%"), g_percent, g_cpu);
+    if (usedChanged || name != p.figureName) {
+        AutomationProperties::SetName(p.figure, p.figureName = name);
+        AutomationProperties::SetHelpText(p.figure, usage + L", " + std::wstring(p.words.cpu.Text()));
+    }
+
+    bool old = g_helper == HelperState::kOld;
+    p.notice.Visibility(Shown(old || g_helper == HelperState::kMissing));
+    auto note = ui::Unbroken(old ? T(L"도우미를 다시 설치해야 합니다", L"Helper needs reinstalling")
+                                 : T(L"도우미가 없어 일부만 비웁니다", L"Helper missing, only part is freed"));
+    if (note != p.noticeText.Text()) {
+        p.noticeText.Text(note);
+        ui::SetTip(
+            *p.look, p.notice,
+            old ? T(L"관리자 도우미를 다시 설치해야 합니다.", L"The administrator helper needs to be reinstalled.")
+                : T(L"관리자 도우미가 없어 내 프로그램의 작업 집합만 비웁니다.",
+                    L"Without the administrator helper, only working sets of your own apps are cleaned."));
+    }
+    bool cleaning = g_cleaning;
+    PCWSTR action = cleaning ? T(L"정리 중", L"Cleaning") : T(L"지금 정리", L"Clean Now");
+    if (p.cleanButton.root.IsEnabled() == cleaning) {
+        say(p.cleanButton.label, action);
+        AutomationProperties::SetName(p.cleanButton.root, action);
+        p.cleanButton.root.IsEnabled(!cleaning);
+        p.cleanButton.root.Opacity(cleaning ? 0.6 : 1.0);
+    }
+    say(p.last, LastLine());
+    std::wstring automatic = AutoLine();
+    say(p.autoLine, ui::Unbroken(automatic));
+    p.autoLine.Visibility(Shown(!automatic.empty()));
 }
 
 // ---- programs page ---------------------------------------------------------------
 
-constexpr double kColCpu = 44, kColMem = 58, kRowBar = 150;
+constexpr double kColMem = 64, kColGap = 8, kRowPad = 8;
+constexpr double kHotCpu = 30;  // a program at this many percent stands out
 
-void PaintRow(Row& r) {
-    const Palette& c = *g_panel->c;
-    bool sortCpu = g_prefs.sortCpu;
-    bool hot = r.cpu >= 30;
-    // The list is gone through every tick, and most rows read the same as the tick before.
-    RowLook look{r.name,
-                 r.cpu < 0 ? L"—" : r.cpu < 10 ? Format(L"%.1f %%", r.cpu) : Format(L"%.0f %%", r.cpu),
-                 Bytes(r.mem),
-                 r.targets.size(),
-                 sortCpu,
-                 hot,
-                 r.confirm,
-                 r.hover,
-                 r.locked,
-                 r.busy,
-                 r.hung,
-                 r.admin};
-    if (r.painted && *r.painted == look) return;
-    r.root.Child(r.confirm ? (wux::UIElement)r.ask : (wux::UIElement)r.line);
-    r.line.Background(Brush(r.hover && !r.locked ? Ink(c, 8) : 0));
-    r.line.Opacity(r.locked ? 0.55 : r.busy ? 0.6 : 1.0);
-    bool showKill = r.hover && !r.locked && !r.busy;
-    auto shown = [](bool v) { return v ? wux::Visibility::Visible : wux::Visibility::Collapsed; };
-    r.cpuText.Visibility(shown(!showKill && !r.locked));
-    r.memText.Visibility(shown(!showKill && !r.locked));
-    r.kill.root.Visibility(shown(showKill));
-    r.lock.Visibility(shown(r.locked));
-    r.title.Text(r.name);
-    r.badges.Children().Clear();
-    auto badge = [&](const std::wstring& text, bool warn) {
-        auto b = Box(ControlRadius(c, 6, 18), warn ? WithAlpha(c.warn, 0x2E) : Ink(c, 8));
-        b.Height(18);
-        b.Padding({5, 0, 5, 0});
-        auto row = HStack(3);
-        row.VerticalAlignment(wux::VerticalAlignment::Center);
-        if (warn) row.Children().Append(Glyph(kGlyphWarn, 10, c.warn));
-        row.Children().Append(Text(text, 11, warn ? c.warn : c.muted, 500));
-        b.Child(row);
-        r.badges.Children().Append(b);
-    };
-    if (r.targets.size() > 1) badge(Format(T(L"%d개", L"%d"), int(r.targets.size())), false);
-    if (r.hung) badge(T(L"응답 없음", L"Not responding"), true);
-    if (r.admin) r.badges.Children().Append(Glyph(kGlyphShield, 11, c.faint));
-    r.cpuText.Text(look.cpuText);
-    r.cpuText.Foreground(Brush(hot ? c.warn : sortCpu ? c.fg : c.muted));
-    r.cpuText.FontWeight(Weight(hot ? 600 : sortCpu ? 500 : 400));
-    r.memText.Text(look.memText);
-    r.memText.Foreground(Brush(sortCpu ? c.muted : c.fg));
-    r.memText.FontWeight(Weight(sortCpu ? 400 : 500));
-    r.askText.Text(r.targets.size() > 1
-                       ? Format(T(L"%s %d개를 끝낼까요?", L"End %s (%d)?"), r.name.c_str(), int(r.targets.size()))
-                       : Format(T(L"%s를 끝낼까요?", L"End %s?"), r.name.c_str()));
-    r.yesText.Text(r.targets.size() > 1 ? T(L"모두 끝내기", L"End all") : T(L"끝내기", L"End"));
-    r.painted = std::move(look);
-}
+void PaintRow(Row& r);
 
-// A row's handlers outlive the row (they stay held until the window closes, while rows of
-// ended programs go at the next refresh), so they look their row up by key when they run.
+// A row's handlers can outlive it for a moment (LetGo), so they look their row up by key when
+// they run.
 Row* FindRow(const std::wstring& key) {
     if (!g_panel) return nullptr;
     auto it = g_panel->rows.find(key);
     return it == g_panel->rows.end() ? nullptr : it->second.get();
 }
 
+// The End key keeps its place in the tab order even while the pointer is elsewhere.
+void AddKill(Row& r) {
+    r.handlers.plain = g_keep.plain;
+    r.kill =
+        ui::IconButton(r.handlers, *g_panel->look, *g_panel->tones, kGlyphClose, T(L"끝내기", L"End"), [key = r.key] {
+            if (Row* row = FindRow(key); row && !row->locked && !row->busy && !row->targets.empty()) {
+                bool keyboard = row->kill.root.FocusState() == wux::FocusState::Keyboard;
+                row->asked = row->targets;
+                PaintRow(*row);
+                if (keyboard) row->cancel.Focus(wux::FocusState::Keyboard);
+            }
+        });
+    r.kill.root.VerticalAlignment(wux::VerticalAlignment::Center);
+    r.line.Children().Append(ui::InColumn(r.kill.root, 2));
+    auto focus = [key = r.key](bool on) {
+        if (Row* row = FindRow(key)) {
+            row->focused = on;
+            PaintRow(*row);
+        }
+    };
+    ui::Keep(r.handlers, r.kill.root.GotFocus(winrt::auto_revoke, [focus](auto&&, auto&&) { focus(true); }));
+    ui::Keep(r.handlers, r.kill.root.LostFocus(winrt::auto_revoke, [focus](auto&&, auto&&) { focus(false); }));
+}
+
+// Cancel has the plain look; ending cannot be undone, so it is red.
+void AddQuestion(Row& r) {
+    const bloom::Look& look = *g_panel->look;
+    const bloom::Tones& tones = *g_panel->tones;
+    r.ask = ui::MakePlate({.fill = bloom::Flat(look.leadPane)}, look.corner.card, -90, -44).root;
+    r.ask.Margin({kRowPad, 3, kRowPad, 5});
+    auto stack = ui::VStack(look.size.room);
+    stack.Margin({look.size.room, look.size.room, look.size.room, look.size.room});
+    auto question = ui::Columns({0, -1}, 8);
+    r.askTile = MakeTile(look, 24, r.name);
+    r.askTile.root.VerticalAlignment(wux::VerticalAlignment::Top);
+    if (auto icon = r.tile.image.Source()) ShowIcon(r.askTile, icon);
+    question.Children().Append(r.askTile.root);
+    auto words = ui::VStack(2);
+    r.askText = ui::Wrapped(L"", look.type.name);
+    ui::Weigh(r.askText, look.type.name.weight);
+    r.askText.LineHeight(19);
+    words.Children().Append(r.askText);
+    words.Children().Append(
+        ui::Wrapped(T(L"창을 먼저 닫고, 3초 뒤에도 남은 것만 끝냅니다. 저장을 묻는 창이 뜨면 두고 알려 드립니다.",
+                      L"Tries closing windows first and force-ends only what remains after 3 seconds. If a "
+                      L"save prompt appears, it is left open and you will be notified."),
+                    look.type.note));
+    question.Children().Append(ui::InColumn(words, 1));
+    stack.Children().Append(question);
+    auto buttons = ui::HStack(8);
+    buttons.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    auto no = ui::MakeButton(
+        r.handlers, look, tones, ui::Kind::kPlain, L"", T(L"취소", L"Cancel"),
+        [key = r.key] {
+            if (Row* row = FindRow(key)) {
+                bool keyboard = row->cancel.FocusState() == wux::FocusState::Keyboard;
+                row->asked.clear();
+                PaintRow(*row);
+                if (keyboard) row->kill.root.Focus(wux::FocusState::Keyboard);
+            }
+        },
+        look.size.button);
+    auto yes = ui::MakeButton(
+        r.handlers, look, tones, ui::Kind::kDanger, L"", T(L"끝내기", L"End"),
+        [key = r.key] {
+            Row* row = FindRow(key);
+            if (!row || row->asked.empty()) return;
+            auto asked = std::exchange(row->asked, {});
+            row->busy = StartKill(key, row->name, std::move(asked), g_panel->taskbar);
+            PaintRow(*row);
+        },
+        look.size.button);
+    r.cancel = no.root;
+    r.confirm = yes.root;
+    r.yesText = yes.label;
+    buttons.Children().Append(no.root);
+    buttons.Children().Append(yes.root);
+    stack.Children().Append(buttons);
+    r.ask.Children().Append(stack);
+}
+
+void PaintRow(Row& r) {
+    const bloom::Look& look = *g_panel->look;
+    bool sortCpu = g_prefs.sortCpu;
+    bool hot = r.cpu >= kHotCpu;
+    // The list is gone through every tick, and most rows read the same as the tick before.
+    RowLook now{r.name,
+                r.cpu < 0    ? L"—"
+                : r.cpu < 10 ? Format(L"%.1f%%", r.cpu)
+                             : Format(L"%.0f%%", r.cpu),
+                Bytes(r.mem),
+                r.targets.size(),
+                r.asked.size(),
+                sortCpu,
+                hot,
+                r.hover,
+                r.focused,
+                r.locked,
+                r.busy,
+                r.hung,
+                r.admin};
+    if (r.painted && *r.painted == now) return;
+    bool asking = !r.asked.empty();
+    if (asking && !r.ask) AddQuestion(r);
+    bool active = r.hover || r.focused;
+    r.line.Background(ui::Brush(active && !r.locked ? look.plane1 : 0));
+    r.line.Opacity(r.locked ? 0.55 : r.busy ? 0.6 : 1.0);
+    r.kill.root.Visibility(Shown(!r.locked && !r.busy));
+    r.kill.root.Opacity(active ? 1 : 0);
+    r.lock.Visibility(Shown(r.locked));
+    r.badges.Children().Clear();
+    auto badge = [&](const std::wstring& text, bool warn) {
+        uint32_t ink = warn ? look.warn.word : look.dim;
+        auto row = ui::HStack(4);
+        if (warn) row.Children().Append(ui::Glyph(kGlyphWarn, 11, ink));
+        row.Children().Append(ui::Text(text, 12, ink));
+        auto b = ui::Box(bloom::Corner(look, 18), look.plane1);
+        b.Height(18);
+        b.Padding({7, 0, 7, 0});
+        b.Child(row);
+        r.badges.Children().Append(b);
+    };
+    if (r.targets.size() > 1) badge(Format(T(L"%d개", L"%d"), int(r.targets.size())), false);
+    if (r.hung) badge(T(L"응답 없음", L"Not responding"), true);
+    if (r.admin) r.badges.Children().Append(ui::Glyph(kGlyphShield, 12, look.faint));
+    if (!r.painted || r.painted->name != r.name) {
+        r.title.Text(r.name);
+        ui::SetTip(look, r.title, r.name);
+        wux::Automation::AutomationProperties::SetName(r.kill.root, std::wstring(T(L"끝내기", L"End")) + L" " + r.name);
+    }
+    r.cpuText.Text(L"CPU " + now.cpuText);
+    r.cpuText.Foreground(ui::Brush(hot ? look.warn.word : sortCpu ? look.text : look.dim));
+    ui::Weigh(r.cpuText, hot ? 600 : 400);
+    r.memText.Text(now.memText);
+    r.memText.Foreground(ui::Brush(sortCpu ? look.dim : look.text));
+    if (asking) {
+        bool several = r.asked.size() > 1;
+        auto title = several ? Format(T(L"%s %d개를 끝낼까요?", L"End %s (%d)?"), r.name.c_str(), int(r.asked.size()))
+                             : Format(T(L"%s를 끝낼까요?", L"End %s?"), r.name.c_str());
+        r.askText.Text(ui::Unbroken(title));
+        r.yesText.Text(several ? T(L"모두 끝내기", L"End all") : T(L"끝내기", L"End"));
+        wux::Automation::AutomationProperties::SetName(r.confirm, r.yesText.Text());
+        wux::Automation::AutomationProperties::SetHelpText(r.cancel, title);
+        wux::Automation::AutomationProperties::SetHelpText(r.confirm, title);
+    }
+    bool swap = !r.painted || asking != (r.painted->asked > 0);
+    r.painted = std::move(now);
+    // Detaching the previous line may itself raise LostFocus.
+    if (swap) r.root.Child(asking ? r.ask : r.line);
+}
+
 std::unique_ptr<Row> BuildRow(const std::wstring& key, const std::wstring& name) {
-    const Palette& c = *g_panel->c;
+    const bloom::Look& look = *g_panel->look;
     auto r = std::make_unique<Row>();
     r->key = key;
     r->name = name;
     r->root = wuxc::Border();
 
-    r->line = Columns({28, -1, kColCpu, kColMem}, 8);
-    r->line.Height(44);
-    r->line.Padding({6, 0, 8, 0});
-    r->line.CornerRadius({8, 8, 8, 8});
-    r->tile = MakeTile(28, 8, name);
-    r->tile.root.VerticalAlignment(wux::VerticalAlignment::Center);
+    r->line = ui::Columns({look.size.seat, -1, look.size.iconButton, kColMem}, kColGap);
+    r->line.Height(look.size.rowTwo);
+    r->line.Padding({kRowPad, 0, kRowPad, 0});
+    r->line.CornerRadius(ui::Round(look.corner.row));
+    r->tile = MakeTile(look, look.size.seat, name);
     r->line.Children().Append(r->tile.root);
 
-    auto middle = VStack(5);
+    auto middle = ui::VStack(1);
     middle.VerticalAlignment(wux::VerticalAlignment::Center);
-    auto nameLine = HStack(5);
-    r->title = Text(name, 13, c.fg, 500);
-    r->title.MaxWidth(kRowBar);
-    r->badges = HStack(4);
+    // The badges stand right after the name, which gives way to them.
+    auto nameLine = ui::Columns({-1, 0}, 0);
+    nameLine.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    r->title = ui::Text(name, look.type.row);
+    r->badges = ui::HStack(4);
+    r->badges.Margin({6, 0, 0, 0});
     nameLine.Children().Append(r->title);
-    nameLine.Children().Append(r->badges);
+    nameLine.Children().Append(ui::InColumn(r->badges, 1));
     middle.Children().Append(nameLine);
-    r->bar = MakeBar(kRowBar, 2);
-    middle.Children().Append(r->bar.track);
-    r->line.Children().Append(InColumn(middle, 1));
-
-    r->cpuText = Text(L"", 12, c.muted);
-    r->cpuText.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    r->line.Children().Append(InColumn(r->cpuText, 2));
-    r->memText = Text(L"", 12, c.fg, 500);
+    r->cpuText = ui::Text(L"", look.type.note);
+    middle.Children().Append(r->cpuText);
+    r->line.Children().Append(ui::InColumn(middle, 1));
+    r->memText = ui::Text(L"", look.type.name.size, look.text);
     r->memText.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    r->line.Children().Append(InColumn(r->memText, 3));
-
-    r->kill = MakeButton(Kind::kSolid, kGlyphPower, T(L"끝내기", L"End"), true, [key] {
+    wux::Documents::Typography::SetNumeralAlignment(r->memText, wux::FontNumeralAlignment::Tabular);
+    r->line.Children().Append(ui::InColumn(r->memText, 3));
+    r->lock = ui::Glyph(kGlyphLock, 12, look.faint);
+    r->line.Children().Append(ui::InColumn(r->lock, 2));
+    AddKill(*r);
+    auto hover = [key](bool on) {
         if (Row* row = FindRow(key)) {
-            row->confirm = true;
+            row->hover = on;
             PaintRow(*row);
         }
-    });
-    r->kill.root.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    r->kill.root.VerticalAlignment(wux::VerticalAlignment::Center);
-    wuxc::Grid::SetColumn(r->kill.root, 2);
-    wuxc::Grid::SetColumnSpan(r->kill.root, 2);
-    r->line.Children().Append(r->kill.root);
-    r->lock = Glyph(kGlyphLock, 12, c.faint);
-    r->lock.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    r->line.Children().Append(InColumn(r->lock, 3));
-    OnHover(
-        r->line,
-        [key] {
-            if (Row* row = FindRow(key)) {
-                row->hover = true;
-                PaintRow(*row);
-            }
-        },
-        [key] {
-            if (Row* row = FindRow(key)) {
-                row->hover = false;
-                PaintRow(*row);
-            }
-        });
+    };
+    ui::OnHover(r->handlers, r->line, [hover] { hover(true); }, [hover] { hover(false); });
 
-    // The question: cancel has the default look; ending cannot be undone, so it is red.
-    r->ask = Box(10, Ink(c, 8));
-    r->ask.Margin({0, 2, 0, 2});
-    r->ask.Padding({12, 10, 10, 10});
-    auto askStack = VStack(8);
-    auto question = Columns({0, -1}, 10);
-    r->askTile = MakeTile(28, 8, name);
-    question.Children().Append(r->askTile.root);
-    auto words = VStack(1);
-    r->askText = Text(L"", 13, c.fg);
-    words.Children().Append(r->askText);
-    words.Children().Append(Wrapped(T(L"창을 먼저 닫고, 3초 뒤에도 남은 것만 끝냅니다. 저장을 묻는 창이 뜨면 두고 알려 드립니다.",
-                                      L"Tries closing windows first and force-ends only what remains after 3 seconds. If a "
-                                      L"save prompt appears, it is left open and you will be notified."),
-                                    12, c.faint));
-    question.Children().Append(InColumn(words, 1));
-    askStack.Children().Append(question);
-    auto buttons = HStack(6);
-    buttons.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    auto no = MakeButton(Kind::kOutline, nullptr, T(L"취소", L"Cancel"), true, [key] {
-        if (Row* row = FindRow(key)) {
-            row->confirm = false;
-            PaintRow(*row);
-        }
-    });
-    auto yes = MakeButton(Kind::kDanger, nullptr, T(L"끝내기", L"End"), true, [key] {
-        Row* row = FindRow(key);
-        if (!row) return;
-        row->confirm = false;
-        row->busy = true;
-        PaintRow(*row);
-        StartKill(key, row->name, row->targets, g_panel->taskbar);
-    });
-    r->yesText = yes.label;
-    buttons.Children().Append(no.root);
-    buttons.Children().Append(yes.root);
-    askStack.Children().Append(buttons);
-    r->ask.Child(askStack);
     return r;
 }
 
-void SetRowBar(Row& r, double fraction) {
-    const Palette& c = *g_panel->c;
-    uint32_t color = g_prefs.sortCpu && r.cpu >= 30 ? c.warn : c.accent;
-    if (r.barFraction == fraction && r.barColor == color) return;  // as it is set already
-    r.bar.Set(fraction, color);
-    r.barFraction = fraction;
-    r.barColor = color;
+// A page of a search and the list under it, which has the region down to the panel's foot, `room` over and under it.
+wux::FrameworkElement UnderSearch(const bloom::Look& look,
+                                  const wux::FrameworkElement& search,
+                                  const wux::FrameworkElement& list,
+                                  double room) {
+    auto region = ui::Region(look, list, room, true);
+    region.Margin({-ui::Reach(look), look.size.apart, -ui::Reach(look), 0});
+    wuxc::Grid page;
+    page.Margin({0, look.size.underHead, 0, 0});
+    SetRows(page, {search, region}, 1);
+    return page;
 }
 
-// A w8 search field, height 28: `changed` gets the lower-cased text as it is typed.
-// `focus` puts the caret in it once it is on screen. In the Dew look a raised capsule.
-wuxc::Border SearchField(const Palette& c, const std::wstring& text, std::function<void(const std::wstring&)> changed,
-                         bool focus = false) {
-    auto search = Box(ControlRadius(c, 8, 28), Ink(c, 8));
-    search.Height(28);
-    search.Padding({Pick(c, 10, 12), 0, Pick(c, 10, 12), 0});
-    if (c.dew) Face(search, c.btn, c.dew->lift);
-    auto searchRow = Columns({0, -1}, 8);
-    searchRow.Children().Append(Glyph(kGlyphSearch, 12, c.faint));
-    wuxc::TextBox box;
-    StyleTextBox(box, c);
-    box.PlaceholderText(T(L"찾기", L"Search"));
-    box.Text(text);
-    Keep(box.TextChanged(winrt::auto_revoke, [box, changed](auto&&, auto&&) {
-        if (g_panel) changed(Lower(std::wstring(box.Text())));
-    }));
-    if (focus)
-        Keep(box.Loaded(winrt::auto_revoke, [box](auto&&, auto&&) { box.Focus(wux::FocusState::Programmatic); }));
-    searchRow.Children().Append(InColumn(box, 1));
-    search.Child(searchRow);
-    OnClick(search, [box] { box.Focus(wux::FocusState::Programmatic); });
-    return search;
-}
-
-wux::UIElement BuildPrograms() {
+wux::FrameworkElement BuildPrograms(const bloom::Look& look, const bloom::Tones& tones) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(0);
-
-    auto tools = Columns({-1, 0}, 6);
-    tools.Margin({0, Pick(c, 10, 0), 0, 0});
-    tools.Children().Append(SearchField(c, p.filter, [](const std::wstring& text) {
+    auto tools = ui::Columns({-1, 0}, 8);
+    tools.Children().Append(SearchField(look, tones, look.size.main, p.filter, [](const std::wstring& text) {
+        if (!g_panel) return;
         g_panel->filter = text;
         RefreshPrograms();
     }));
-    auto sort = MakeSegment({T(L"메모리순", L"By memory"), T(L"CPU순", L"By CPU")}, false, 24, g_prefs.sortCpu ? 1 : 0,
-                            [](int i) {
-                                g_prefs.sortCpu = i == 1;
-                                SavePrefs();
-                                RefreshPrograms();
-                            });
-    tools.Children().Append(InColumn(sort.root, 1));
-    page.Children().Append(tools);
+    auto sort =
+        ui::MakeSegment(g_keep, look, {T(L"메모리순", L"By memory"), T(L"CPU순", L"By CPU")}, g_prefs.sortCpu ? 1 : 0,
+                        [](int i) {
+                            g_prefs.sortCpu = i == 1;
+                            SavePrefs();
+                            RefreshPrograms();
+                        },
+                        {.pad = 8});
+    g_keep.push_back(sort.s);
+    sort.root.VerticalAlignment(wux::VerticalAlignment::Center);
+    tools.Children().Append(ui::InColumn(sort.root, 1));
 
-    auto cols = Columns({-1, kColCpu, kColMem}, 8);
-    cols.Padding(Pick(c, {42, 10, 8, 4}, {42 + kDewGap, 9, 8 + kDewGap, 5}));  // over the rows' columns
-    cols.Children().Append(Text(T(L"프로그램", L"Programs"), 11, c.faint));
-    p.colCpu = Text(L"CPU", 11, c.faint);
-    p.colCpu.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    p.colMem = Text(T(L"메모리", L"Memory"), 11, c.faint);
-    p.colMem.HorizontalAlignment(wux::HorizontalAlignment::Right);
-    cols.Children().Append(InColumn(p.colCpu, 1));
-    cols.Children().Append(InColumn(p.colMem, 2));
-    page.Children().Append(cols);
+    auto cols = ui::Columns({-1, kColMem}, kColGap);  // over the rows' columns
+    cols.Margin({look.size.seat + kColGap, 0, 0, 4});
+    auto head = [&](const std::wstring& name, int column) {
+        auto text = ui::Text(name, look.type.note);
+        if (column) text.HorizontalAlignment(wux::HorizontalAlignment::Right);
+        cols.Children().Append(ui::InColumn(text, column));
+        return text;
+    };
+    head(T(L"프로그램", L"Programs"), 0);
+    p.colMem = head(T(L"메모리", L"Memory"), 1);
 
-    wuxc::ScrollViewer scroll;
-    scroll.MaxHeight(440);
-    scroll.HorizontalScrollBarVisibility(wuxc::ScrollBarVisibility::Disabled);
-    scroll.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Hidden);
-    p.list = VStack(1);
-    scroll.Content(p.list);
-    page.Children().Append(Listed(c, scroll));
+    p.list = ui::VStack(1);
+    p.none = ui::Text(T(L"찾는 프로그램이 없습니다", L"No matching programs found"), look.type.row.size, look.faint);
+    p.none.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    p.none.Visibility(wux::Visibility::Collapsed);
+    wuxc::Grid lists;
+    lists.Margin({-kRowPad, 0, -kRowPad, 0});
+    lists.Children().Append(WithMarker(look, ui::Scrolled(p.list, INFINITY)));
+    lists.Children().Append(p.none);
 
-    p.toastBox = c.dew ? ModuleBox(c) : Box(10, Ink(c, 8));
-    p.toastBox.Padding({12, 9, 12, 9});
-    p.toastBox.Margin({0, Pick(c, 8, kDewGap), 0, 0});
-    auto toastRow = Columns({0, -1}, 10);
-    toastRow.Children().Append(Glyph(kGlyphCheck, 12, c.ok));
-    p.toast = Wrapped(L"", 12, c.fg);
-    toastRow.Children().Append(InColumn(p.toast, 1));
-    p.toastBox.Child(toastRow);
-    p.toastBox.Visibility(wux::Visibility::Collapsed);
-    page.Children().Append(p.toastBox);
+    p.toastBox = ui::MakePlate(look.card, look.corner.note, -60, -36).root;
+    p.toastBox.Margin({0, 8, 0, 2});
+    auto toastRow = ui::Columns({0, -1}, 10);
+    toastRow.Margin({12, 9, 12, 9});
+    p.toastMark = ui::Glyph(L"", 13, 0);
+    toastRow.Children().Append(p.toastMark);
+    p.toast = ui::Wrapped(L"", look.type.note.size, look.text);
+    toastRow.Children().Append(ui::InColumn(p.toast, 1));
+    p.toastBox.Children().Append(toastRow);
 
     wuxc::Border footLine;
     footLine.BorderThickness({0, 1, 0, 0});
-    footLine.BorderBrush(Brush(Ink(c, 8)));
-    footLine.Padding(Pick(c, {4, 8, 4, 0}, {12, 8, 12, 5}));
+    footLine.BorderBrush(ui::Brush(look.line));
+    footLine.Padding({0, 10, 0, 0});
     footLine.Margin({0, 8, 0, 0});
-    p.foot = Text(L"", 12, c.faint);
+    p.foot = ui::Text(L"", look.type.note);
     footLine.Child(p.foot);
-    page.Children().Append(footLine);
 
-    p.rows.clear();
-    p.order.clear();
-    DropIconJobs();  // the new rows ask for theirs again
-    return page;
+    wuxc::Grid programs;
+    SetRows(programs, {cols, lists, p.toastBox, footLine}, 1);
+    return UnderSearch(look, tools, programs, 10);
 }
 
 // Worker: icon pixels and the file's description for one program.
@@ -3533,23 +2925,20 @@ wuxm::ImageSource ToBitmap(const Pixels& pixels, int size) {
     return bitmap;
 }
 
-void ShowIcon(Tile& t, const wuxm::ImageSource& source) {
-    t.image.Source(source);
-    t.letter.Visibility(wux::Visibility::Collapsed);
-}
-
 // The listed programs' icons and descriptions are read by one worker thread, one after
 // the other in the order asked for (the list's, from the top), not by a thread for each
 // row. The worker starts with the first request and ends once nothing waits; the unload
 // waits for it as for any worker.
 struct IconJob {
     std::wstring key, path;
+    uint64_t generation;
 };
+uint64_t g_iconGeneration;  // taskbar thread: a new list may already have a row with the same key
 std::mutex g_iconLock;
 std::deque<IconJob> g_iconJobs;  // under g_iconLock
 bool g_iconWorker = false;       // a worker is reading them; under g_iconLock
 
-void IconWorker() {
+void IconWorker() try {
     for (;;) {
         IconJob job;
         {
@@ -3565,9 +2954,9 @@ void IconWorker() {
         Pixels pixels;
         bool icon = IconPixels(job.path, kSize, &pixels);
         std::wstring name = Description(job.path);
-        Post([key = std::move(job.key), pixels = std::move(pixels), icon, name] {
-            if (!g_panel) return;
-            if (!name.empty()) g_panel->known[key].second = name;
+        g_thread.Post([key = std::move(job.key), pixels = std::move(pixels), icon, name, generation = job.generation] {
+            if (!g_panel || generation != g_iconGeneration) return;
+            if (!name.empty()) g_panel->known[key] = name;
             auto it = g_panel->rows.find(key);
             if (it == g_panel->rows.end()) return;
             Row& r = *it->second;
@@ -3575,49 +2964,48 @@ void IconWorker() {
             if (icon)
                 if (auto source = ToBitmap(pixels, kSize)) {
                     ShowIcon(r.tile, source);
-                    ShowIcon(r.askTile, source);
+                    if (r.askTile.root) ShowIcon(r.askTile, source);
                 }
             PaintRow(r);
         });
     }
+} catch (...) {
+    std::lock_guard lock(g_iconLock);
+    g_iconWorker = false;
+    throw;
 }
 
 // The window closed, or its list is built anew: what still waits is not read. The worker
 // finishes the one it is at and ends.
 void DropIconJobs() {
+    g_iconGeneration++;
     std::lock_guard lock(g_iconLock);
     g_iconJobs.clear();
 }
 
 void LoadIcon(Row& r) {
     if (r.iconAsked || r.path.empty()) return;
-    r.iconAsked = true;
     bool start = false;
     {
         std::lock_guard lock(g_iconLock);
-        g_iconJobs.push_back({r.key, r.path});
+        g_iconJobs.push_back({r.key, r.path, g_iconGeneration});
+        r.iconAsked = true;
         start = !std::exchange(g_iconWorker, true);
     }
-    if (!start) return;
-    try {
-        Worker(IconWorker);
-    } catch (...) {
-        // No thread to be had: the next request tries again, and takes these along. Worker
-        // had counted the thread it could not start.
-        g_pending--;
+    if (start && !Worker(IconWorker)) {
         std::lock_guard lock(g_iconLock);
         g_iconWorker = false;
-        Wh_Log(L"icon worker not started");
+        g_iconJobs.pop_back();
+        r.iconAsked = false;
     }
 }
 
-// `tick`: the timer's refresh or a page just built, which measure the CPU anew. The others (a
-// letter typed in the search field, the sort, a program ended) show the last tick's figures:
-// measured over the moment since it, they would jump between 0 and much more.
-void RefreshPrograms(bool tick) {
-    if (!g_panel || g_panel->page != Page::kPrograms || !g_panel->list) return;
+// What runs now, for the programs page. `tick`: the timer's refresh or a page just built, which
+// measure the CPU anew. The others (a letter typed in the search field, the sort, a program
+// ended) show the last tick's figures: measured over the moment since it, they would jump
+// between 0 and much more.
+Reading ReadPrograms(bool tick) {
     auto& p = *g_panel;
-    const Palette& c = *p.c;
     auto procs = Snapshot(p.buffer);
     uint64_t now = NowFiletime();
     double elapsed = p.lastCpuAt ? double(now - p.lastCpuAt) : 0;
@@ -3635,18 +3023,15 @@ void RefreshPrograms(bool tick) {
         },
         (LPARAM)&hung);
 
-    struct Group {
-        std::wstring file;
-        std::vector<KillTarget> targets;
-        uint64_t mem = 0;
-        double cpu = 0;
-        bool cpuKnown = true, admin = false, hung = false;
-    };
-    std::map<std::wstring, Group> groups;
+    Reading reading;
+    reading.processes = procs.size();
     for (auto& proc : procs) {
-        std::wstring key = Lower(proc.name);
-        auto& g = groups[key];
+        auto [it, fresh] = p.seen.try_emplace(proc.pid);
+        auto& [created, admin, path] = it->second;
+        if (fresh || created != proc.created) it->second = {proc.created, NeedsAdmin(proc.pid), ProcessPath(proc.pid)};
+        auto& g = reading.programs[ProgramKey(path, proc.name)];
         g.file = proc.name;
+        g.path = path;
         g.targets.push_back({proc.pid, proc.created, proc.privateWs});
         g.mem += proc.privateWs;
         if (tick) {
@@ -3658,35 +3043,51 @@ void RefreshPrograms(bool tick) {
                 g.cpuKnown = false;
         }
         g.hung |= hung.contains(proc.pid);
-        uint64_t adminKey = (uint64_t(proc.pid) << 32) ^ proc.created;
-        auto known = p.admin.find(adminKey);
-        if (known == p.admin.end()) known = p.admin.emplace(adminKey, NeedsAdmin(proc.pid)).first;
-        g.admin |= known->second;
+        g.admin |= admin;
     }
     if (tick) {
+        if (p.seen.size() != nowCpu.size())
+            std::erase_if(p.seen, [&](const auto& entry) { return !nowCpu.contains(entry.first); });
         p.lastCpu = std::move(nowCpu);
         p.lastCpuAt = now;
         p.tickCpu.clear();
-        for (auto& [key, g] : groups) p.tickCpu[key] = elapsed > 0 && g.cpuKnown ? g.cpu : -1;
+        for (auto& [key, g] : reading.programs) p.tickCpu[key] = elapsed > 0 && g.cpuKnown ? g.cpu : -1;
     }
+    return reading;
+}
 
-    // The programs the filter lets through, with what they are sorted by, in the groups'
+// Keeps an open question to the processes it was asked about, as `r.targets` now has them: the
+// ones that ended drop out of it, and with the last of them it closes. One that started since
+// is another program, whatever its file is called.
+void KeepAsked(Row& r) {
+    std::vector<KillTarget> still;
+    for (auto& t : r.targets)
+        if (std::ranges::any_of(r.asked, [&](auto& a) { return a.pid == t.pid && a.created == t.created; }))
+            still.push_back(t);
+    r.asked = std::move(still);
+}
+
+// The list as `reading` has it, which it takes the processes from.
+void DrawPrograms(Reading& reading) {
+    auto& p = *g_panel;
+    const bloom::Look& look = *p.look;
+
+    // The programs the filter lets through, with what they are sorted by, in the reading's
     // order (by key). No row is made yet: only the ones the list has room for get one.
     struct Item {
         const std::wstring* key;
-        Group* group;
+        Program* program;
         std::wstring name;
         uint64_t mem;
         double cpu;
-        size_t index;  // its place in the groups' order, which equal ones keep
+        size_t index;  // its place in the reading's order, which equal ones keep
     };
     std::vector<Item> items;
-    items.reserve(groups.size());
-    for (auto& [key, g] : groups) {
-        auto known = p.known.find(key);
-        std::wstring name = known == p.known.end() || known->second.second.empty() ? BaseName(g.file)
-                                                                                    : known->second.second;
-        if (!p.filter.empty() && Lower(name).find(p.filter) == std::wstring::npos && key.find(p.filter) == std::wstring::npos)
+    items.reserve(reading.programs.size());
+    for (auto& [key, g] : reading.programs) {
+        std::wstring name = NameOf(key, g.file);
+        if (!p.filter.empty() && Lower(name).find(p.filter) == std::wstring::npos &&
+            Lower(g.file).find(p.filter) == std::wstring::npos)
             continue;
         auto cpu = p.tickCpu.find(key);  // a program started since the last tick shows "—" until the next
         items.push_back({&key, &g, std::move(name), g.mem, cpu == p.tickCpu.end() ? -1 : cpu->second, items.size()});
@@ -3708,429 +3109,450 @@ void RefreshPrograms(bool tick) {
         return a.index < b.index;
     });
     items.resize(listed);
-    double top = 0;
-    for (auto& item : items) top = std::max(top, cpu ? item.cpu : double(item.mem));
     std::vector<std::wstring> order;
     order.reserve(items.size());
     for (auto& item : items) {
         const std::wstring& key = *item.key;
-        Group& g = *item.group;
-        auto& known = p.known[key];
-        if (known.first.empty()) known.first = ProcessPath(g.targets[0].pid);
         auto& row = p.rows[key];
         if (!row) row = BuildRow(key, item.name);
         Row& r = *row;
         r.name = std::move(item.name);
-        r.path = known.first;
-        r.targets = std::move(g.targets);
+        r.path = std::move(item.program->path);
+        r.targets = std::move(item.program->targets);
+        KeepAsked(r);
         r.mem = item.mem;
         r.cpu = item.cpu;
-        r.locked = Protected(key);
-        r.admin = g.admin && !r.locked;
-        r.hung = g.hung;
+        r.locked = Protected(Lower(item.program->file));
+        r.admin = item.program->admin && !r.locked;
+        r.hung = item.program->hung;
         PaintRow(r);
-        SetRowBar(r, top > 0 ? (cpu ? std::max(0.0, r.cpu) : double(r.mem)) / top : 0);
-        LoadIcon(r);
         order.push_back(key);
     }
     if (order != p.order) {
+        // A CPU tick may sort a row out from under the keyboard. Follow that exact button, never its position.
+        wuxc::Button held{nullptr};
+        for (auto& key : order) {
+            auto& row = *p.rows[key];
+            for (auto& button : {row.kill.root, row.cancel, row.confirm})
+                if (button && button.FocusState() == wux::FocusState::Keyboard) held = button;
+        }
         p.list.Children().Clear();
         for (auto& key : order) p.list.Children().Append(p.rows[key]->root);
         p.order = order;
+        if (held) held.Focus(wux::FocusState::Keyboard);
     }
-    p.colCpu.Foreground(Brush(cpu ? c.fg : c.faint));
-    p.colCpu.FontWeight(Weight(cpu ? 500 : 400));
-    p.colMem.Foreground(Brush(cpu ? c.faint : c.fg));
-    p.colMem.FontWeight(Weight(cpu ? 400 : 500));
-    p.foot.Text(Format(T(L"실행 중 %d개 · 커밋 %s / %s GB", L"%d running · Committed %s / %s GB"), int(procs.size()),
+    p.none.Visibility(Shown(order.empty()));
+    p.colMem.Foreground(ui::Brush(cpu ? look.faint : look.text));
+    p.foot.Text(Format(T(L"실행 중 %d개, 커밋 %s / %s GB", L"%d running, committed %s / %s GB"), int(reading.processes),
                        Gb(g_mem.commit).c_str(), Gb(g_mem.commitLimit).c_str()));
-    p.toastBox.Visibility(g_toastText.empty() ? wux::Visibility::Collapsed : wux::Visibility::Visible);
-    p.toast.Text(g_toastText);
+    p.toastBox.Visibility(Shown(!g_toastText.empty()));
+    p.toast.Text(ui::Unbroken(g_toastText));
+    p.toastMark.Text(g_toastDone ? kGlyphCheck : kGlyphWarn);
+    p.toastMark.Foreground(ui::Brush(g_toastDone ? look.ok.mark : look.warn.mark));
+}
+
+// See ReadPrograms for `tick`.
+void RefreshPrograms(bool tick) {
+    if (!g_panel || g_panel->page != Page::kPrograms || !g_panel->list) return;
+    auto& p = *g_panel;
+    auto reading = ReadPrograms(tick);
+    DrawPrograms(reading);
+    for (auto& key : p.order) LoadIcon(*p.rows[key]);
 }
 
 // ---- settings page and the program picker -------------------------------------------
 
-// A page taller than the window scrolls with the wheel or touch, with no scroll bar
-// drawn over its right edge.
-wux::UIElement Scrolled(const wux::UIElement& content, double maxHeight) {
-    wuxc::ScrollViewer scroll;
-    scroll.MaxHeight(maxHeight);
-    scroll.HorizontalScrollBarVisibility(wuxc::ScrollBarVisibility::Disabled);
-    scroll.VerticalScrollBarVisibility(wuxc::ScrollBarVisibility::Hidden);
-    scroll.Content(content);
-    return scroll;
+wuxc::TextBlock Help(const bloom::Look& look, const std::wstring& words) {
+    auto t = ui::Wrapped(words, look.type.note);
+    t.Margin({0, 8, 0, 0});
+    return t;
 }
 
-wux::UIElement BuildSettings() {
-    auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(0);
-
-    page.Children().Append(SectionHead(T(L"작업표시줄 아이콘", L"Taskbar icon"), T(L"우클릭으로 전환", L"Right-click to switch")));
-    auto shows = MakeSegment({T(L"메모리", L"Memory"), L"CPU", T(L"메모리+CPU", L"Memory + CPU")}, true, 28,
-                             int(g_prefs.show), [](int i) {
-                                 g_prefs.show = Show(i);
-                                 SavePrefs();
-                                 OnShowChanged();
-                             });
-    shows.root.Margin({0, 0, 0, Pick(c, 6, kDewGap)});
-    page.Children().Append(shows.root);
+// The three ways to draw the taskbar icon, each shown as it looks.
+wux::FrameworkElement IconStyles(const bloom::Look& look) {
     Meter sample = g_prefs.show == Show::kCpu ? Meter::kCpu : Meter::kMemory;
-    auto styles = Columns({-1, -1, -1}, Pick(c, 6, kDewGap));
+    int on = int(g_prefs.icon);
+    auto choice = ui::MakeSegment(g_keep, look, {L"", L"", L""}, on, [](int i) {
+        g_prefs.icon = IconStyle(i);
+        SavePrefs();
+        OnShowChanged();
+    });
+    g_keep.push_back(choice.s);
+    PCWSTR names[] = {T(L"선", L"Outline"), T(L"채움", L"Fill"), T(L"꽉 채움", L"Solid")};
+    auto icons = ui::Columns({-1, -1, -1}, 0);
+    icons.IsHitTestVisible(false);
     for (int i = 0; i < 3; i++) {
-        bool on = int(g_prefs.icon) == i;
-        // In the Dew look all three are raised faces with no ring: the chosen one is the lighter,
-        // over a shade along its bottom, as a segment's chosen item is.
-        auto chip = Box(ControlRadius(c, 8, 40), on ? c.btn : 0);
-        chip.Height(40);
-        if (c.dew) {
-            Face(chip, on ? c.dew->segOn : c.btn, c.dew->lift, on ? c.dew->onShade : 0);
-        } else {
-            chip.BorderThickness({on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0, on ? 1.5 : 1.0});
-            chip.BorderBrush(Brush(Ink(c, on ? 25 : 15)));
-        }
+        ui::SetTip(look, choice.s->keys[i], names[i]);
         MeterIcon icon;
         icon.Build(sample, 16.0 / kH);
         g_keep.insert(g_keep.end(), icon.handlers.begin(), icon.handlers.end());  // the page's from here
-        icon.Paint(46, IconStyle(i), c);
+        icon.Paint(46, IconStyle(i), look.text, bloom::OnAccent(look, look.text));
         icon.canvas.HorizontalAlignment(wux::HorizontalAlignment::Center);
         icon.canvas.VerticalAlignment(wux::VerticalAlignment::Center);
-        chip.Child(icon.canvas);
-        if (!on)
-            OnHover(
-                chip, [chip, cp = &c] { chip.Background(Brush(cp->dew ? cp->btnHover : Ink(*cp, 5))); },
-                [chip, cp = &c] { chip.Background(Brush(cp->dew ? cp->btn : 0)); });
-        OnClick(chip, [i] {
-            g_prefs.icon = IconStyle(i);
-            SavePrefs();
-            OnShowChanged();
-        });
-        styles.Children().Append(InColumn(chip, i));
+        icons.Children().Append(ui::InColumn(icon.canvas, i));
     }
-    page.Children().Append(styles);
+    wuxc::Grid both;
+    both.Children().Append(choice.root);
+    both.Children().Append(icons);
+    return both;
+}
 
-    page.Children().Append(SectionHead(T(L"정리할 곳", L"Areas to Clean"), T(L"지금 정리와 자동 정리", L"Manual & auto cleanup")));
-    auto area = [](unsigned bit, PCWSTR ko, PCWSTR en) {
-        return MakeKey(T(ko, en), (g_prefs.areas & bit) != 0, [bit](bool on) {
+// A key for each of `areas` (its bit and its name), in rows as wide as the page. `last` shows
+// the key that comes on when the last one is turned off; the page's keys share it.
+struct Area {
+    unsigned bit;
+    PCWSTR name;
+};
+void AddAreas(const wuxc::StackPanel& page,
+              const bloom::Look& look,
+              double width,
+              double top,
+              const std::shared_ptr<std::function<void(bool)>>& last,
+              std::initializer_list<Area> areas) {
+    constexpr double kGap = 6;
+    wuxc::StackPanel row{nullptr};
+    double used = 0;
+    for (auto [bit, name] : areas) {
+        auto change = [bit = bit, last](bool on) {
             g_prefs.areas = on ? g_prefs.areas | bit : g_prefs.areas & ~bit;
-            if (!g_prefs.areas) g_prefs.areas = kWorkingSets;
+            if (!g_prefs.areas) {
+                g_prefs.areas = kWorkingSets;
+                (*last)(true);
+            }
+            SavePrefs();
+        };
+        // Measure with the check so turning it on never pushes a key to another row.
+        auto key = AreaKey(look, name, true, change);
+        key.Measure({INFINITY, INFINITY});
+        double widest = key.DesiredSize().Width;
+        key.IsChecked((g_prefs.areas & bit) != 0);
+        if (!row || used + kGap + widest > width) {
+            row = ui::HStack(kGap);
+            row.Margin({0, page.Children().Size() ? top : 0, 0, 0});
+            page.Children().Append(row);
+            top = kGap;
+            used = -kGap;
+        }
+        used += kGap + widest;
+        if (bit == kWorkingSets)
+            *last = [weak = winrt::make_weak(key)](bool show) {
+                if (auto sets = weak.get()) sets.IsChecked(show);
+            };
+        row.Children().Append(key);
+    }
+}
+
+wux::FrameworkElement BuildSettings(const bloom::Look& look, const bloom::Tones& tones) {
+    auto icon = ui::VStack(8);
+    auto shows = ui::MakeSegment(g_keep, look, {T(L"메모리", L"Memory"), L"CPU", T(L"메모리+CPU", L"Memory + CPU")},
+                                 int(g_prefs.show), [](int i) {
+                                     g_prefs.show = Show(i);
+                                     SavePrefs();
+                                     OnShowChanged();
+                                 });
+    g_keep.push_back(shows.s);
+    icon.Children().Append(shows.root);
+    icon.Children().Append(IconStyles(look));
+
+    double inner = ui::Inner(look, look.size.window);
+    auto areas = ui::VStack(0);
+    auto last = std::make_shared<std::function<void(bool)>>();
+    AddAreas(areas, look, inner, 0, last,
+             {{kWorkingSets, T(L"작업 집합", L"Working sets")},
+              {kSystemFileCache, T(L"시스템 파일 캐시", L"System file cache")},
+              {kLowPriorityStandby, T(L"낮은 우선순위 대기", L"Low-priority standby list")},
+              {kCombine, T(L"메모리 합치기", L"Combine memory pages")},
+              {kRegistryCache, T(L"레지스트리 캐시", L"Registry cache")}});
+    areas.Children().Append(Help(look, T(L"잠깐 멈칫할 수 있습니다. 자동 정리에서는 빠집니다",
+                                         L"May cause a brief freeze. Skipped in auto cleanup")));
+    AddAreas(areas, look, inner, 8, last,
+             {{kStandby, T(L"대기 목록 전체", L"Full standby list")},
+              {kModified, T(L"수정된 페이지", L"Modified page list")}});
+
+    auto number = [&](int& value, int lo, int hi, PCWSTR unit, const std::wstring& name) {
+        ui::NumberSpec spec{.value = value, .lo = lo, .hi = hi, .unit = unit, .height = look.size.main};
+        spec.changed = [&value](int v) {
+            value = v;
+            SavePrefs();
+        };
+        auto field = ui::MakeNumberField(g_keep, look, tones, spec);
+        wux::Automation::AutomationProperties::SetName(field.box, name);
+        return field.root;
+    };
+    auto turn = [&](bool& value, const std::wstring& name) {
+        auto s = ui::Switch(g_keep, look, tones, value, [&value](bool on) {
+            value = on;
             SavePrefs();
         });
+        wux::Automation::AutomationProperties::SetName(s, name);
+        return s;
     };
-    // No wrap panel in the shell's XAML: the keys go in rows of their own.
-    auto keyRow = [&](std::initializer_list<wuxc::Border> keys, double top) {
-        auto row = HStack(6);
-        row.Margin({0, top, 0, 0});
-        for (auto& k : keys) row.Children().Append(k);
-        page.Children().Append(row);
-    };
-    keyRow({area(kWorkingSets, L"작업 집합", L"Working sets"),
-            area(kSystemFileCache, L"시스템 파일 캐시", L"System file cache")},
-           0);
-    keyRow({area(kLowPriorityStandby, L"낮은 우선순위 대기", L"Low-priority standby list"),
-            area(kCombine, L"메모리 합치기", L"Combine memory pages")},
-           6);
-    keyRow({area(kRegistryCache, L"레지스트리 캐시", L"Registry cache")}, 6);
-    page.Children().Append(Help(T(L"잠깐 멈칫할 수 있음 · 자동 정리에서는 빠짐", L"May cause a brief freeze · Skipped in auto cleanup")));
-    keyRow({area(kStandby, L"대기 목록 전체", L"Full standby list"), area(kModified, L"수정된 페이지", L"Modified page list")}, 6);
+    std::wstring over = T(L"사용률이 넘으면", L"When usage exceeds"),
+                 every = T(L"일정한 간격마다", L"At regular intervals");
+    auto automatic = ui::Rows(
+        look, {ui::OptionRow(look, nullptr, over, T(L"30초에 한 번까지", L"At most once every 30 seconds"),
+                             {number(g_prefs.autoPercent, 50, 99, L"%", over), turn(g_prefs.autoPercentOn, over)}),
+               ui::OptionRow(look, nullptr, every, L"",
+                             {number(g_prefs.autoMinutes, 1, 1440, T(L"분", L"min"), every),
+                              turn(g_prefs.autoIntervalOn, every)})});
 
-    page.Children().Append(SectionHead(T(L"자동 정리", L"Auto cleanup")));
-    auto percent = NumberBox(g_prefs.autoPercent, 50, 99, L"%", [](int v) {
-        g_prefs.autoPercent = v;
-        SavePrefs();
-    });
-    auto minutes = NumberBox(g_prefs.autoMinutes, 1, 1440, T(L"분", L"min"), [](int v) {
-        g_prefs.autoMinutes = v;
-        SavePrefs();
-    });
-    page.Children().Append(PanelOf({
-        OptionRow(nullptr, T(L"사용률이 넘으면", L"When usage exceeds"), T(L"30초에 한 번까지", L"At most once every 30 seconds"),
-                  {percent, MakeSwitch(g_prefs.autoPercentOn,
-                                       [](bool on) {
-                                           g_prefs.autoPercentOn = on;
-                                           SavePrefs();
-                                       })}),
-        OptionRow(nullptr, T(L"일정한 간격마다", L"At regular intervals"), L"",
-                  {minutes, MakeSwitch(g_prefs.autoIntervalOn,
-                                       [](bool on) {
-                                           g_prefs.autoIntervalOn = on;
-                                           SavePrefs();
-                                       })}),
-    }));
-
-    page.Children().Append(SectionHead(T(L"예외 프로그램", L"Excluded programs"),
-                                       Format(T(L"%d개", L"%d"), int(g_prefs.exclude.size()))));
+    auto excluded = ui::VStack(0);
     if (!g_prefs.exclude.empty()) {
         std::vector<wux::FrameworkElement> rows;
         for (auto& file : g_prefs.exclude) {
-            auto known = p.known.find(file);
-            std::wstring name = known != p.known.end() && !known->second.second.empty() ? known->second.second : BaseName(file);
-            auto row = Columns({22, -1, 0, 0}, 10);
-            row.Height(40);
-            row.Padding({10, 0, 6, 0});
-            auto tile = MakeTile(22, 7, name);
-            tile.root.VerticalAlignment(wux::VerticalAlignment::Center);
-            row.Children().Append(tile.root);
-            row.Children().Append(InColumn(Text(name, 13, c.fg, 500), 1));
-            row.Children().Append(InColumn(Text(file, 12, c.faint), 2));
-            std::wstring key = file;
-            auto remove = MakeButton(Kind::kGhost, kGlyphClose, L"", true, [key] {
+            std::wstring name = NameOfAll(file);
+            auto row = ui::Columns({24, -1, 0, 0}, 10);
+            row.Height(look.size.row);
+            row.Children().Append(MakeTile(look, 24, name).root);
+            row.Children().Append(ui::InColumn(ui::Text(name, look.type.row), 1));
+            row.Children().Append(ui::InColumn(ui::Text(file, look.type.note), 2));
+            auto remove = ui::IconButton(g_keep, look, tones, kGlyphClose, T(L"제거", L"Remove"), [key = file] {
                 std::erase(g_prefs.exclude, key);
                 SavePrefs();
                 ShowPage(Page::kSettings);
             });
+            remove.glyph.FontSize(12);
             remove.root.VerticalAlignment(wux::VerticalAlignment::Center);
-            row.Children().Append(InColumn(remove.root, 3));
+            remove.root.Margin({0, 0, -ui::PastIcon(look), 0});
+            row.Children().Append(ui::InColumn(remove.root, 3));
             rows.push_back(row);
         }
-        page.Children().Append(PanelOf(rows));
+        excluded.Children().Append(ui::Rows(look, rows));
     }
-    // The dashed "add" box: a dashed rectangle under the label. In the Dew look, where a
-    // face has no outline, a raised capsule.
-    wuxc::Grid add;
-    add.Height(36);
-    add.Margin({0, Pick(c, 6, kDewGap), 0, 0});
-    add.Background(Brush(0));
-    wuxc::Border face{nullptr};
-    if (c.dew) {
-        face = Box(ControlRadius(c, 12, 36), 0);
-        Face(face, c.btn, c.dew->lift);
-        add.Children().Append(face);
-    } else {
-        wuxs::Rectangle dash;
-        dash.RadiusX(12);
-        dash.RadiusY(12);
-        dash.Stroke(Brush(Ink(c, 25)));
-        dash.StrokeThickness(1);
-        wuxm::DoubleCollection dashes;
-        dashes.Append(4);
-        dashes.Append(3);
-        dash.StrokeDashArray(dashes);
-        add.Children().Append(dash);
-    }
-    auto addLabel = HStack(6);
-    addLabel.HorizontalAlignment(wux::HorizontalAlignment::Center);
-    addLabel.VerticalAlignment(wux::VerticalAlignment::Center);
-    auto addGlyph = Glyph(kGlyphAdd, 11, c.muted);
-    auto addText = Text(T(L"실행 중인 프로그램에서 추가", L"Add from running programs"), 12, c.muted, 500);
-    addLabel.Children().Append(addGlyph);
-    addLabel.Children().Append(addText);
-    add.Children().Append(addLabel);
-    OnHover(
-        add,
-        [add, face, addGlyph, addText, cp = &c] {
-            if (face) face.Background(Brush(cp->btnHover));
-            else add.Background(Brush(Ink(*cp, 5)));
-            addGlyph.Foreground(Brush(cp->fg));
-            addText.Foreground(Brush(cp->fg));
-        },
-        [add, face, addGlyph, addText, cp = &c] {
-            if (face) face.Background(Brush(cp->btn));
-            else add.Background(Brush(0));
-            addGlyph.Foreground(Brush(cp->muted));
-            addText.Foreground(Brush(cp->muted));
-        });
-    OnClick(add, [] { ShowPage(Page::kPick); });
-    page.Children().Append(add);
-    page.Children().Append(Help(T(L"예외 프로그램은 작업 집합을 비우지 않습니다. 대기 목록과 파일 캐시는 시스템 전체라 예외 없이 비웁니다.",
-                                  L"Excluded programs keep their working sets intact. Standby lists and file caches "
-                                  L"apply system-wide and are always cleaned.")));
+    auto add =
+        ui::MakeButton(g_keep, look, tones, ui::Kind::kPlain, kGlyphAdd,
+                       T(L"실행 중인 프로그램에서 추가", L"Add from running programs"), [] { ShowPage(Page::kPick); });
+    add.glyph.FontSize(12);
+    add.root.Margin({0, g_prefs.exclude.empty() ? 0.0 : 8.0, 0, 0});
+    excluded.Children().Append(add.root);
+    excluded.Children().Append(Help(
+        look,
+        T(L"예외 프로그램은 작업 집합을 비우지 않습니다. 대기 목록과 파일 캐시는 시스템 전체라 예외 없이 비웁니다.",
+          L"Excluded programs keep their working sets intact. Standby lists and file caches "
+          L"apply system-wide and are always cleaned.")));
 
-    page.Children().Append(SectionHead(T(L"관리자 도우미", L"Administrator helper")));
     bool ready = g_helper == HelperState::kReady;
     wux::FrameworkElement lead{nullptr};
     if (ready) {
         wuxs::Ellipse lamp;
         lamp.Width(8);
         lamp.Height(8);
-        lamp.Fill(Brush(c.ok));
+        lamp.Fill(ui::Brush(look.ok.mark));
         lead = lamp;
     } else {
-        lead = Glyph(kGlyphShield, 14, c.faint);
+        lead = ui::Glyph(kGlyphShield, 15, look.faint);
     }
-    auto helperButton = MakeButton(Kind::kSolid, nullptr, ready ? T(L"제거", L"Remove") : T(L"설치", L"Install"), true,
-                                   [ready] { InstallHelper(ready); });
-    page.Children().Append(PanelOf({OptionRow(
-        lead,
-        ready ? T(L"설치됨", L"Installed")
-              : g_helper == HelperState::kOld ? T(L"다시 설치 필요", L"Reinstall required") : T(L"없음", L"None"),
-        ready ? T(L"정리할 때만 잠깐 실행되고 끝납니다", L"Runs briefly only during cleanup and exits")
-              : T(L"정리할 때만 잠깐 실행되고 끝납니다 · 설치할 때 UAC를 한 번 묻습니다",
-                  L"Runs briefly only during cleanup · Prompts for UAC once during installation"),
-        {helperButton.root})}));
-    return Scrolled(page, 520);
+    auto helperButton = ui::MakeButton(
+        g_keep, look, tones, ui::Kind::kPlain, L"", ready ? T(L"제거", L"Remove") : T(L"설치", L"Install"),
+        [ready] { InstallHelper(ready); }, 30);
+    auto helper =
+        ui::OptionRow(look, lead,
+                      ready                           ? T(L"설치됨", L"Installed")
+                      : g_helper == HelperState::kOld ? T(L"다시 설치 필요", L"Reinstall required")
+                                                      : T(L"없음", L"None"),
+                      ready ? T(L"정리할 때만 잠깐 실행되고 끝납니다", L"Runs briefly only during cleanup and exits")
+                            : T(L"정리할 때만 잠깐 실행됩니다\n설치할 때 UAC를 한 번 묻습니다",
+                                L"Runs briefly only during cleanup\nPrompts for UAC once during installation"),
+                      {helperButton.root});
+
+    return ui::Groups(look, {{.content = icon,
+                              .title = T(L"작업표시줄 아이콘", L"Taskbar icon"),
+                              .end = T(L"우클릭으로 전환", L"Right-click to switch")},
+                             {.content = areas,
+                              .title = T(L"정리할 곳", L"Areas to Clean"),
+                              .end = T(L"지금 정리와 자동 정리", L"Manual & auto cleanup")},
+                             {.content = automatic, .title = T(L"자동 정리", L"Auto cleanup"), .rows = true},
+                             {.content = excluded,
+                              .title = T(L"예외 프로그램", L"Excluded programs"),
+                              .end = Format(T(L"%d개", L"%d"), int(g_prefs.exclude.size()))},
+                             {.content = helper, .title = T(L"관리자 도우미", L"Administrator helper"), .rows = true}});
 }
 
-// Running programs to leave alone: one snapshot, a press adds.
-// Running programs to pick from, narrowed by name or file name as the search is typed.
-wux::UIElement BuildPicker() {
-    auto& p = *g_panel;
-    const Palette& c = *p.c;
-    auto page = VStack(1);
-    struct Entry {
-        wuxc::Border row;
-        std::wstring text;  // lower-case label and file name
-    };
-    auto entries = std::make_shared<std::vector<Entry>>();
-    auto none = Help(T(L"찾는 프로그램이 없습니다", L"No matching programs found"));
-    none.Visibility(wux::Visibility::Collapsed);
+// Running programs that can be left alone and are not yet.
+std::map<std::wstring, std::wstring> ReadRunning() {
     std::map<std::wstring, std::wstring> names;
-    for (auto& proc : Snapshot(p.buffer)) {
+    for (auto& proc : Snapshot(g_panel->buffer)) {
         std::wstring key = Lower(proc.name);
         if (!Protected(key) && PlainExeName(key) && std::ranges::find(g_prefs.exclude, key) == g_prefs.exclude.end())
             names[key] = proc.name;
     }
-    for (auto& [key, file] : names) {
-        auto known = p.known.find(key);
-        std::wstring label = known != p.known.end() && !known->second.second.empty() ? known->second.second : BaseName(file);
-        auto row = Box(8, 0);
-        row.Height(36);
-        row.Padding({8, 0, 8, 0});
-        auto g = Columns({22, -1, 0}, 10);
-        auto tile = MakeTile(22, 7, label);
-        tile.root.VerticalAlignment(wux::VerticalAlignment::Center);
-        g.Children().Append(tile.root);
-        auto name = Text(label, 13, c.fg), exe = Text(key, 12, c.faint);
-        g.Children().Append(InColumn(name, 1));
-        g.Children().Append(InColumn(exe, 2));
-        row.Child(g);
-        if (c.dew)  // a list to pick from is a menu: the line under the pointer takes the chosen fill
-            OnHover(
-                row,
-                [row, name, exe, cp = &c] {
-                    row.Background(Brush(cp->dew->sel));
-                    name.Foreground(Brush(kOnSel));
-                    exe.Foreground(Brush(kOnSel));
-                },
-                [row, name, exe, cp = &c] {
-                    row.Background(Brush(0));
-                    name.Foreground(Brush(cp->fg));
-                    exe.Foreground(Brush(cp->faint));
-                });
-        else
-            OnHover(row, [row, cp = &c] { row.Background(Brush(Ink(*cp, 8))); }, [row] { row.Background(Brush(0)); });
-        std::wstring k = key;
-        OnClick(row, [k] {
-            if (g_prefs.exclude.size() < 200) g_prefs.exclude.push_back(k);
-            SavePrefs();
-            ShowPage(Page::kSettings);
-        });
-        page.Children().Append(row);
+    return names;
+}
+
+// Those programs to pick from, narrowed by name or file name as the search is typed; a press
+// adds one.
+wux::FrameworkElement BuildPicker(const bloom::Look& look, const bloom::Tones& tones) {
+    auto& p = *g_panel;
+    auto list = ui::VStack(1);
+    struct Entry {
+        wuxc::Button row;
+        std::wstring text;  // lower-case label and file name
+    };
+    auto entries = std::make_shared<std::vector<Entry>>();
+    for (auto& [key, file] : p.running) {
+        std::wstring label = NameOfAll(file);
+        auto line = ui::Columns({24, -1, 0}, 10);
+        line.Height(look.size.row);
+        line.Children().Append(MakeTile(look, 24, label).root);
+        line.Children().Append(ui::InColumn(ui::Text(label, look.type.row), 1));
+        auto fileName = ui::Text(key, look.type.note);
+        fileName.MaxWidth(136);
+        line.Children().Append(ui::InColumn(fileName, 2));
+        auto row = ui::RowKey(g_keep, look, line, label + L" " + key, [key = key] {
+                       if (g_prefs.exclude.size() < 200) g_prefs.exclude.push_back(key);
+                       SavePrefs();
+                       ShowPage(Page::kSettings);
+                   }).root;
+        row.Margin({});
+        list.Children().Append(row);
         entries->push_back({row, Lower(label) + L"\n" + key});
     }
-    page.Children().Append(none);
-    auto frame = VStack(Pick(c, 8, kDewGap));
-    frame.Margin({0, Pick(c, 8, 0), 0, 0});
-    frame.Children().Append(SearchField(c, L"", [entries, none](const std::wstring& text) {
-        bool any = false;
-        for (auto& e : *entries) {
-            bool shown = text.empty() || e.text.find(text) != std::wstring::npos;
-            e.row.Visibility(shown ? wux::Visibility::Visible : wux::Visibility::Collapsed);
-            any |= shown;
-        }
-        none.Visibility(any || entries->empty() ? wux::Visibility::Collapsed : wux::Visibility::Visible);
-    }, true));
-    frame.Children().Append(Listed(c, Scrolled(page, 444)));
-    return frame;
+    auto none = ui::Text(T(L"찾는 프로그램이 없습니다", L"No matching programs found"), look.type.row.size, look.faint);
+    none.HorizontalAlignment(wux::HorizontalAlignment::Center);
+    none.Visibility(wux::Visibility::Collapsed);
+    auto search = SearchField(
+        look, tones, look.size.main, L"",
+        [entries, none](const std::wstring& text) {
+            bool any = false;
+            for (auto& e : *entries) {
+                bool shown = text.empty() || e.text.find(text) != std::wstring::npos;
+                e.row.Visibility(Shown(shown));
+                any |= shown;
+            }
+            none.Visibility(Shown(!any && !entries->empty()));
+        },
+        true);
+    wuxc::Grid lists;
+    auto scroll = WithMarker(look, ui::Scrolled(list, INFINITY));
+    scroll.Margin({-kRowPad, 0, -kRowPad, 0});
+    lists.Children().Append(scroll);
+    lists.Children().Append(none);
+    return UnderSearch(look, search, lists, 4);
 }
 
 // ---- the frame ---------------------------------------------------------------------
 
-// The top line: [clean | programs] and the gear, or a way back and the page's name. In the
-// Dew look the add-on's name leads it, then the tabs at their own width, then the gear.
-wux::UIElement BuildHead(Page page) {
-    const Palette& c = *g_panel->c;
-    if (page == Page::kClean || page == Page::kPrograms) {
-        bool dew = c.dew != nullptr;
-        auto row = dew ? Columns({-1, 0, 0}, 8) : Columns({-1, 0}, 6);
-        int column = 0;
-        if (dew) {
-            row.Margin({4, 1, 0, 3});  // with the head's padding: in line with the modules' words, 6 over, 10 under
-            row.Children().Append(Text(T(L"메모리 정리", L"Memory Clean"), 13, c.fg, 600));
-            column = 1;
-        }
-        auto tabs = MakeSegment({T(L"정리", L"Clean"), T(L"프로그램", L"Programs")}, !dew, dew ? 24 : 28,
-                                page == Page::kPrograms ? 1 : 0, [](int i) {
-                                    Page target = i ? Page::kPrograms : Page::kClean;
-                                    if (g_panel && g_panel->page != target) ShowPage(target);
-                                });
-        row.Children().Append(InColumn(tabs.root, column));
-        auto gear = MakeButton(Kind::kGhost, kGlyphSettings, L"", false, [] { ShowPage(Page::kSettings); });
-        wux::Automation::AutomationProperties::SetName(gear.root, T(L"정리 설정", L"Cleaner Settings"));
-        gear.root.VerticalAlignment(wux::VerticalAlignment::Center);
-        row.Children().Append(InColumn(gear.root, column + 1));
-        return row;
+// The two main pages share a head where they have tabs. Otherwise the list has its own Back key.
+bool WithTabs(const bloom::Look& look, Page page) {
+    return look.tabs && (page == Page::kClean || page == Page::kPrograms);
+}
+
+wux::FrameworkElement BuildHead(const bloom::Look& look, const bloom::Tones& tones, Page page) {
+    auto button = [&](PCWSTR glyph, PCWSTR tip, Page to) {
+        return ui::IconButton(g_keep, look, tones, glyph, tip, [to] { ShowPage(to); }).root;
+    };
+    PCWSTR programs = T(L"프로그램", L"Programs"), settings = T(L"정리 설정", L"Cleaner Settings");
+    auto gear = [&] { return button(kGlyphSettings, settings, Page::kSettings); };
+    if (WithTabs(look, page) || page == Page::kClean) {
+        std::vector<wux::FrameworkElement> keys;
+        if (!look.tabs) keys.push_back(button(kGlyphList, programs, Page::kPrograms));
+        keys.push_back(gear());
+        auto seat = ui::Seat(look, ModuleIcon(look.size.headIcon, look.text));
+        auto head = ui::Head(look, seat, T(L"메모리", L"Memory"), {ui::HeadButtons(look, keys)});
+        if (!look.tabs) return head;
+        auto both =
+            ui::MakeSegment(g_keep, look, {T(L"정리", L"Clean"), programs}, page == Page::kPrograms ? 1 : 0, [](int i) {
+                Page target = i ? Page::kPrograms : Page::kClean;
+                if (g_panel && g_panel->page != target) ShowPage(target);
+            });
+        g_keep.push_back(both.s);
+        auto top = ui::VStack(look.size.underHead);
+        top.Children().Append(head);
+        top.Children().Append(both.root);
+        return top;
     }
-    auto row = Columns({0, -1}, 6);
-    row.Height(32);
-    bool pick = page == Page::kPick;
-    auto back = MakeButton(Kind::kGhost, kGlyphBack, L"", false, [pick] { ShowPage(pick ? Page::kSettings : Page::kClean); });
-    back.root.VerticalAlignment(wux::VerticalAlignment::Center);
-    row.Children().Append(back.root);
-    row.Children().Append(InColumn(
-        Text(pick ? T(L"예외로 둘 프로그램", L"Programs to Exclude") : T(L"정리 설정", L"Cleaner Settings"), 13, c.fg, 600), 1));
-    return row;
+    Page to = page == Page::kPick ? Page::kSettings : Page::kClean;
+    std::vector<wux::FrameworkElement> right;
+    if (page == Page::kPrograms) right.push_back(ui::HeadButtons(look, {gear()}));
+    return ui::Head(look, ui::BackButton(g_keep, look, tones, T(L"뒤로", L"Back"), [to] { ShowPage(to); }),
+                    page == Page::kPick       ? T(L"예외로 둘 프로그램", L"Programs to Exclude")
+                    : page == Page::kSettings ? settings
+                                              : programs,
+                    right);
+}
+
+// Draws a page from what is known already; ShowPage reads what it needs first.
+void DrawPage(Page page) {
+    auto& p = *g_panel;
+    const bloom::Look& look = *p.look;
+    const bloom::Tones& tones = *p.tones;
+    p.page = page;
+    p.words = {};
+    p.cacheLine = nullptr;
+    p.share = -1;
+    p.alert.reset();
+    p.cpuShown = false;
+    p.figureName.clear();
+    if (p.list) {
+        p.rows.clear();
+        p.order.clear();
+        DropIconJobs();
+        p.list = nullptr;
+    }
+    LetGo(g_keep);
+    wux::FrameworkElement content{nullptr};
+    switch (page) {
+        case Page::kClean:
+            content = BuildClean(look, tones);
+            break;
+        case Page::kPrograms:
+            content = BuildPrograms(look, tones);
+            break;
+        case Page::kSettings:
+            content = BuildSettings(look, tones);
+            break;
+        case Page::kPick:
+            content = BuildPicker(look, tones);
+            break;
+    }
+    bool listed = page == Page::kPrograms || page == Page::kPick;  // its list scrolls in a window of one height
+    p.headHost.Child(BuildHead(look, tones, page));
+    p.bubble.Height(listed ? std::min(ui::BubbleWidth(kTall), p.room) : NAN);
+    RefreshClean();  // before the clean page is measured, with all its lines
+    if (listed) {
+        p.pageHost.Child(content);
+    } else {
+        double most = page == Page::kSettings ? std::min(ui::BubbleWidth(kTall), p.room) : p.room;
+        double room = ui::PageRoom(look, most);
+        if (WithTabs(look, page)) room = std::max(0.0, room - look.size.segment - look.size.underHead);
+        auto fit = ui::FitRoom(look, content, ui::Inner(look, look.size.window), room);
+        if (auto cut = fit.try_as<wuxc::Border>()) {
+            if (auto scroll = cut.Child().try_as<wuxc::ScrollViewer>()) {
+                cut.Child(nullptr);
+                cut.Child(WithMarker(look, scroll));
+            }
+        }
+        p.pageHost.Child(fit);
+    }
+    ui::FitBubble(look, g_look.glass, p.bubble);
 }
 
 void ShowPage(Page page) {
     if (!g_panel) return;
     auto& p = *g_panel;
-    g_c = p.c;
-    p.page = page;
-    p.hero = nullptr;
-    p.cpuHero = nullptr;
-    p.list = nullptr;
-    ReleaseHandlers();
-    wux::UIElement content{nullptr};
-    switch (page) {
-        case Page::kClean:
-            content = BuildClean();
-            break;
-        case Page::kPrograms:
-            p.lastCpuAt = 0;
-            p.lastCpu.clear();
-            content = BuildPrograms();
-            break;
-        case Page::kSettings:
-            content = BuildSettings();
-            break;
-        case Page::kPick:
-            content = BuildPicker();
-            break;
+    if (page == Page::kPrograms) {
+        p.lastCpuAt = 0;
+        p.lastCpu.clear();
     }
-    p.headHost.Child(BuildHead(page));
-    p.pageHost.Child(content);
-    RefreshClean();
-    RefreshPrograms(true);
-}
-
-// A popup window draws the desktop behind it only once DWM lets it.
-void AllowHostBackdrop() {
-    bloom::EachPopupWindow([](HWND window) {
-        BOOL allow = TRUE;
-        DwmSetWindowAttribute(window, 17 /* DWMWA_USE_HOSTBACKDROPBRUSH */, &allow, sizeof(allow));
+    if (page == Page::kPick) p.running = ReadRunning();
+    ui::Repage(p.bubble, [page] {
+        DrawPage(page);
+        RefreshPrograms(true);
     });
 }
 
-// The flyout's own presenter shows nothing: the bubble inside draws the glass. Its shadow
-// stays off in both looks: every showing of a flyout that casts one leaves kernel handles
-// behind in the process. The Dew window's shadows are DewShade's.
-wux::Style BarePresenter() {
-    wux::Style style{winrt::xaml_typename<wuxc::FlyoutPresenter>()};
-    auto setters = style.Setters();
-    auto set = [&](const wux::DependencyProperty& property, const wf::IInspectable& value) {
-        setters.Append(wux::Setter(property, value));
-    };
-    set(wuxc::Control::PaddingProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::BackgroundProperty(), Brush(0));
-    set(wuxc::Control::BorderThicknessProperty(), XamlBox(wux::Thickness{}));
-    set(wuxc::Control::CornerRadiusProperty(), XamlBox(wux::CornerRadius{}));
-    set(wuxc::FlyoutPresenter::IsDefaultShadowEnabledProperty(), box_value(false));
-    set(wux::FrameworkElement::MinWidthProperty(), box_value(0.0));
-    set(wux::FrameworkElement::MinHeightProperty(), box_value(0.0));
-    set(wux::FrameworkElement::MaxWidthProperty(), box_value(10000.0));
-    set(wux::FrameworkElement::MaxHeightProperty(), box_value(10000.0));
-    return style;
+// The window's content, on `page`, for the theme `dark` and the state in g_mem, g_prefs and
+// g_helper.
+void BuildBubble(bool dark, Page page = Page::kClean) {
+    auto& p = *g_panel;
+    p.look = &LookOf(dark);
+    p.tones = &g_tones[dark];
+    p.headHost = wuxc::Border();
+    p.pageHost = wuxc::Border();
+    wuxc::Grid frame;
+    SetRows(frame, {p.headHost, p.pageHost}, 1);
+    p.bubble = ui::Bubble(*p.look, g_look.glass, p.look->size.window, frame);
+    DrawPage(page);
 }
 
 void ClosePanel() {
@@ -4139,80 +3561,27 @@ void ClosePanel() {
     g_panelClosedAt = GetTickCount64();
     g_toastText.clear();
     HoldTaskbar(nullptr);
-    ReleaseHandlers();
+    LetGo(g_keep);
     DropIconJobs();
+    panel->opened.revoke();
+    panel->closing.revoke();
+    panel->closed.revoke();
+    panel->shade.Drop();
     try {
         if (panel->flyout) panel->flyout.Hide();
     } catch (...) {
     }
 }
 
-// The window in the Dew look: `bubble` becomes the dark line outside the glass, and the
-// glass inside it holds `content` kDewGap in, under a rim that is bright at the top.
-void DewGlass(const wuxc::Border& bubble, const wux::UIElement& content, const Palette& c) {
-    const DewInk& dew = *c.dew;
-    bubble.CornerRadius({kDewWindow + 1, kDewWindow + 1, kDewWindow + 1, kDewWindow + 1});
-    bubble.BorderThickness({1, 1, 1, 1});
-    bubble.BorderBrush(Brush(dew.edge));
-    auto glass = Box(kDewWindow, 0);
-    glass.Background(GlassBrush(c));
-    glass.BorderThickness({1, 1, 1, 1});
-    glass.BorderBrush(Downward({{0, dew.rimTop}, {0.35, dew.rimMid}, {1, dew.rimLow}}));
-    glass.BackgroundSizing(wuxc::BackgroundSizing::OuterBorderEdge);
-    glass.Padding({kDewGap - 1, kDewGap - 1, kDewGap - 1, kDewGap - 1});
-    glass.Child(content);
-    bubble.Child(glass);
-}
-
-// ---- one add-on window open at a time --------------------------------------------
-// Every Bloom add-on with a window keeps a message-only window titled Bloom.Addon.Flyout;
-// one about to open its window asks the others to close theirs.
-
-constexpr PCWSTR kFlyoutTitle = L"Bloom.Addon.Flyout";
+// One window of Bloom's add-ons at a time.
 constexpr PCWSTR kFlyoutClass = L"Bloom.Addon.memory-clean.Flyout";
-HWND g_flyoutWnd;
-
-UINT CloseFlyoutMsg() {
-    static UINT msg = RegisterWindowMessageW(L"Bloom.Addon.CloseFlyout");
-    return msg;
-}
+ui::FlyoutRule g_rule;  // taskbar thread
 
 HINSTANCE ThisModule() {
     HMODULE module = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCWSTR)&ThisModule, &module);
     return module;
-}
-
-// Created on the taskbar thread, so the request runs where the window lives.
-LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == CloseFlyoutMsg()) {
-        ClosePanel();
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void CreateFlyoutWindow() {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = FlyoutWndProc;
-    wc.hInstance = ThisModule();
-    wc.lpszClassName = kFlyoutClass;
-    RegisterClassW(&wc);
-    g_flyoutWnd = CreateWindowExW(0, kFlyoutClass, kFlyoutTitle, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
-                                  wc.hInstance, nullptr);
-    if (!g_flyoutWnd) Wh_Log(L"no flyout window: %u", GetLastError());
-}
-
-void DestroyFlyoutWindow() {
-    if (g_flyoutWnd) DestroyWindow(g_flyoutWnd);
-    g_flyoutWnd = nullptr;
-    UnregisterClassW(kFlyoutClass, ThisModule());
-}
-
-void CloseOtherFlyouts() {
-    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, nullptr, kFlyoutTitle));)
-        if (w != g_flyoutWnd) PostMessageW(w, CloseFlyoutMsg(), 0, 0);
 }
 
 // Opens the window on the screen's side of a taskbar along the monitor's left (side -1) or right
@@ -4251,8 +3620,9 @@ void ShowFlyoutBeside(Widget& w, const wuxc::Flyout& flyout, const TaskbarLook& 
 // Opens the window over the widget, or under it when the taskbar is at the top, kGap clear
 // of the taskbar's edge rather than of the widget in its middle: the widget's distance to
 // that edge is measured in the taskbar's XAML root. Sideways it is centred on the widget but
-// kept kGap inside the monitor, as Windows' tray windows are near the screen's corner.
-void ShowFlyout(Widget& w, const wuxc::Flyout& flyout) {
+// kept kGap inside the monitor, as Windows' tray windows are near the screen's corner; so are
+// its wider pages, which open round the same middle.
+void ShowFlyout(Widget& w, const wuxc::Flyout& flyout, double widest) {
     auto look = LookAtTaskbar(w.taskbar);
     if (int side = TaskbarSide(look)) {
         ShowFlyoutBeside(w, flyout, look, side);
@@ -4272,7 +3642,7 @@ void ShowFlyout(Widget& w, const wuxc::Flyout& flyout) {
             auto content = flyout.Content().try_as<wux::FrameworkElement>();
             if (content && scale > 0 && GetWindowRect(w.taskbar, &bar) &&
                 GetMonitorInfoW(MonitorFromWindow(w.taskbar, MONITOR_DEFAULTTONEAREST), &mi)) {
-                double center = bar.left / scale + box.X + box.Width / 2, half = content.Width() / 2;
+                double center = bar.left / scale + box.X + box.Width / 2, half = std::max(content.Width(), widest) / 2;
                 double left = mi.rcMonitor.left / scale + kGap, right = mi.rcMonitor.right / scale - kGap;
                 if (center + half > right) shift = right - (center + half);
                 if (center + shift - half < left) shift = left - (center - half);
@@ -4294,74 +3664,44 @@ void TogglePanel(Widget& w) {
         return;
     }
     if (GetTickCount64() - g_panelClosedAt < 300) return;  // the press that just closed it
-    CloseOtherFlyouts();
+    RefreshAccent();
+    g_rule.CloseOthers();
     HoldTaskbar(w.taskbar);
     g_panel = std::make_unique<PanelState>();
     auto& p = *g_panel;
     p.taskbar = w.taskbar;
-    p.c = &WindowPalette(w.root);
-    g_c = p.c;
-    const Palette& c = *p.c;
     g_mem = ReadMem();
-
-    // Width 348, padding 10, radius 12, a w8 edge.
-    p.bubble = wuxc::Border();
-    p.bubble.Width(348);
-    if (!c.dew) {
-        p.bubble.Padding({10, 10, 10, 10});
-        p.bubble.CornerRadius({12, 12, 12, 12});
-        p.bubble.Background(GlassBrush(c));
-        p.bubble.BorderThickness({1, 1, 1, 1});
-        p.bubble.BorderBrush(Brush(Ink(c, 8)));
-    }
-    p.bubble.RequestedTheme(IsLight(c) ? wux::ElementTheme::Light : wux::ElementTheme::Dark);
-    auto frame = VStack(0);
-    p.headHost = wuxc::Border();
-    p.pageHost = wuxc::Border();
-    frame.Children().Append(p.headHost);
-    frame.Children().Append(p.pageHost);
-    if (c.dew) {
-        p.headHost.Padding({8, 5, 8, 7});  // the head's words and controls 12 in from the glass's edge
-        // A page that scrolls is cut along the window's bottom corners, a module's curve there.
-        p.pageHost.CornerRadius({0, 0, kDewModule, kDewModule});
-        DewGlass(p.bubble, frame, c);
-    } else {
-        p.bubble.Child(frame);
-    }
-
-    p.flyout = wuxc::Flyout();
-    p.flyout.FlyoutPresenterStyle(BarePresenter());
-    p.flyout.Content(p.bubble);
-    p.flyout.ShouldConstrainToRootBounds(false);
-    p.flyout.ShowMode(wuxc::Primitives::FlyoutShowMode::Standard);
-    Hold(p.flyoutHandlers, p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) {
-        AllowHostBackdrop();
-        if (g_panel && g_panel->c->dew) {
-            const DewInk& d = *g_panel->c->dew;
-            g_panel->shade.Show(g_panel->bubble, g_panel->taskbar, {d.castWide, d.castFoot}, ShadeMoved, g_queue);
-        }
-    }));
+    auto bar = LookAtTaskbar(w.taskbar);
+    p.room = ui::FlyoutRoom(w.root, bar.monitor, bar.work, bar.bar, TaskbarSide(bar) != 0);
+    BuildBubble(DarkOn(w.root));
+    p.flyout = ui::BareFlyout(p.bubble);
+    p.opened = p.flyout.Opened(winrt::auto_revoke, [](auto&&, auto&&) {
+        ui::AllowHostBackdrop();
+        if (!g_panel) return;
+        const bloom::Look& look = *g_panel->look;
+        g_panel->shade.Show(g_panel->bubble, g_panel->taskbar, ui::ShadowInk(look), ShadeMoved, g_thread.Queue(),
+                            ui::ShadowForm(look));
+    });
     // The shadows go as the window starts to: Closed comes only once it has faded out.
-    Hold(p.flyoutHandlers, p.flyout.Closing(winrt::auto_revoke, [](auto&&, auto&&) {
-        if (g_panel) g_panel->shade.Drop();
-    }));
-    Hold(p.flyoutHandlers, p.flyout.Closed(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
+    p.closing = p.flyout.Closing(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
+        if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) g_panel->shade.Drop();
+    });
+    p.closed = p.flyout.Closed(winrt::auto_revoke, [](wf::IInspectable const& sender, auto&&) {
         if (g_panel && g_panel->flyout == sender.try_as<wuxc::Flyout>()) {
             // The state, with this handler's revoker, goes once this event has finished.
             auto old = std::make_shared<std::unique_ptr<PanelState>>(std::move(g_panel));
-            if (!Post([old] { old->reset(); })) old->reset();
+            if (!g_thread.Post([old] { old->reset(); })) old->reset();
             g_panelClosedAt = GetTickCount64();
             g_toastText.clear();
             HoldTaskbar(nullptr);
-            ReleaseHandlers();
+            LetGo(g_keep);
             DropIconJobs();
         }
-    }));
-    ShowPage(Page::kClean);
-    ShowFlyout(w, p.flyout);
+    });
+    ShowFlyout(w, p.flyout, ui::BubbleWidth(p.look->size.window));
     Worker([] {
         CheckHelper();
-        Post([] {
+        g_thread.Post([] {
             if (g_panel && g_panel->page == Page::kClean) RefreshClean();
         });
     });
@@ -4381,23 +3721,20 @@ void OnCleaned(uint64_t freed, bool helperUsed, bool ok) {
     if (changed) LoadPrefs();
     g_prefs.lastCleanAt = NowFiletime();
     g_prefs.lastFreed = freed;
-    // Not while a read is owed (the file is there but could not be read just now): what is in
-    // memory would go over settings not read yet. That read keeps the two values and writes them.
-    if (g_prefsStamp || !PrefsStamp()) SavePrefs();
+    // Not over a file that has not been read (g_prefsRead): the read that succeeds keeps the two
+    // values and writes them.
+    if (g_prefsRead || Missing(DataDir() + L"\\" + kPrefsFile)) SavePrefs();
     (void)helperUsed;
     (void)ok;
     g_mem = ReadMem();
-    RefreshClean();
+    g_percent = int(g_mem.percent + 0.5);
+    RefreshClean(true);
     if (changed) OnShowChanged();
 }
 
-void OnKilled(const std::wstring& key,
-              const std::wstring& name,
-              int killed,
-              int left,
-              int blocked,
-              uint64_t freed,
-              bool cancelled) {
+// Says how ending `name` went.
+void SetToast(const std::wstring& name, int killed, int left, int blocked, uint64_t freed, bool cancelled) {
+    g_toastDone = !blocked && !left;
     if (blocked)
         g_toastText = Format(T(L"%s: 저장 확인 창이 떠 있어 닫지 않았습니다", L"%s: Left open because a save prompt is showing"),
                              name.c_str());
@@ -4407,16 +3744,28 @@ void OnKilled(const std::wstring& key,
     else if (left)
         g_toastText = Format(T(L"%s: %d개를 끝내지 못했습니다 (관리자 도우미 필요)", L"%s: Could not end %d (administrator helper required)"),
                              name.c_str(), left);
+    else if (!killed)
+        g_toastText = Format(T(L"%s 프로그램은 이미 끝났습니다", L"%s had already ended"), name.c_str());
     else
-        g_toastText = Format(T(L"%s %d개를 끝냈습니다 · %s 돌아옴", L"Ended %s (%d) · %s back"), name.c_str(), killed,
+        g_toastText = Format(T(L"%s %d개를 끝냈습니다. %s 돌아옴", L"Ended %s (%d), %s back"), name.c_str(), killed,
                              Bytes(freed).c_str());
+}
+
+void OnKilled(const std::wstring& key,
+              const std::wstring& name,
+              int killed,
+              int left,
+              int blocked,
+              uint64_t freed,
+              bool cancelled) {
+    SetToast(name, killed, left, blocked, freed, cancelled);
     if (Row* row = FindRow(key)) row->busy = false;
     RefreshPrograms();
 }
 
 winrt::Windows::System::DispatcherQueueTimer g_timer{nullptr};
 winrt::Windows::System::DispatcherQueueTimer g_prefsTimer{nullptr};
-Handlers g_timerHandlers;  // both timers' Tick
+ui::Handlers g_timerHandlers;  // both timers' Tick
 int g_tick = 0;
 int g_refreshSeconds = 2;
 
@@ -4426,10 +3775,29 @@ int Clamped(PCWSTR name, int lo, int hi) {
 }
 uint64_t g_lastAutoAt = 0;  // GetTickCount64
 
+// With the theme "system" the open window turns with the taskbar it opened from: it is drawn
+// again on the page it shows. The widgets see to themselves as they are painted.
+void FollowTheme() {
+    if (!g_panel) return;
+    auto& p = *g_panel;
+    auto w = std::ranges::find_if(g_widgets, [&](auto& w) { return w->taskbar == p.taskbar; });
+    if (w == g_widgets.end() || !(*w)->root.IsLoaded()) return;  // outside a tray it has no theme to go by
+    bool dark = DarkOn((*w)->root);
+    if (dark == p.look->dark) return;
+    BuildBubble(dark, p.page);
+    p.flyout.Content(p.bubble);
+    p.shade.ink = ui::ShadowInk(*p.look);
+    p.shade.drawn = {};  // so that Follow draws them again
+    p.shade.Follow();
+}
+
+void CheckPrefsChanged();
+
 void Tick() {
     if (g_unloading) return;
+    bloom::tray::CheckPrefs(CheckPrefsChanged);
     g_tick++;
-    if (RefreshAccent() && g_panel) ShowPage(g_panel->page);  // the open window is drawn again
+    if (g_panel && RefreshAccent()) DrawPage(g_panel->page);
     g_mem = ReadMem();
     g_percent = int(g_mem.percent + 0.5);
     g_cpu = std::clamp(int(ReadCpu() + 0.5), 0, 100);
@@ -4444,6 +3812,7 @@ void Tick() {
     }
     for (auto& w : g_widgets) PaintWidget(*w);
     PublishFigures();
+    FollowTheme();
     if (g_panel) {
         g_panel->shade.Follow();
         RefreshClean();
@@ -4465,35 +3834,16 @@ void Tick() {
     }
 }
 
-// ---- watching prefs.json --------------------------------------------------------
-// prefs.json is looked at when the data folder tells of a change in it, not each second: a
-// thread of its own waits on the folder and posts CheckPrefsChanged to the taskbar thread,
-// which goes by the file's time as before. g_prefsTimer stays as a slow second look, for a
-// change the watch did not tell of, and goes each second again while a read is owed or
-// nothing watches.
-
-HANDLE g_watchThread;             // set and read on the taskbar thread, ended by the unload
-std::atomic<bool> g_prefsPosted;  // a CheckPrefsChanged is on its way to the taskbar thread
-
-// A write comes as several changes (a temporary file, then its rename): the file is read
-// once the folder has been quiet this long, or has not been for kWatchBusyMs. Without the
-// folder there is nothing to wait on, so it is looked for again every kWatchRetryMs, which
-// finds a new one as soon as the look each second did.
-constexpr DWORD kWatchSettleMs = 250, kWatchBusyMs = 2000, kWatchRetryMs = 1000;
-constexpr std::chrono::seconds kPrefsFallback{60}, kPrefsEachSecond{1};
-std::chrono::seconds g_prefsEvery{0};  // g_prefsTimer's interval as set
+// The runtime watches prefs.json alongside values.json. This timer runs only
+// while the file is there but could not be read.
 
 // LoadPrefs leaves the stamp at 0 when another writer held the file: that read is owed and
 // is tried each second, as it was when every look came a second apart.
 void PacePrefsTimer() {
     if (!g_prefsTimer) return;
     bool owed = !g_prefsStamp && PrefsStamp();
-    auto every = owed || !g_watchThread ? kPrefsEachSecond : kPrefsFallback;
-    if (every == g_prefsEvery) return;
-    g_prefsEvery = every;
-    g_prefsTimer.Stop();
-    g_prefsTimer.Interval(every);
-    g_prefsTimer.Start();
+    if (owed && !g_prefsTimer.IsRunning()) g_prefsTimer.Start();
+    if (!owed && g_prefsTimer.IsRunning()) g_prefsTimer.Stop();
 }
 
 // prefs.json changed under us: read it again and redraw. The picker keeps its place.
@@ -4509,81 +3859,6 @@ void CheckPrefsChanged() {
     PacePrefsTimer();
 }
 
-void PostPrefsCheck() {
-    if (g_prefsPosted.exchange(true)) return;
-    bool posted = Post([] {
-        g_prefsPosted = false;
-        CheckPrefsChanged();
-    });
-    if (!posted) g_prefsPosted = false;
-}
-
-DWORD WINAPI WatchMain(void* self) {
-    const std::wstring dir = DataDir();
-    HANDLE change = INVALID_HANDLE_VALUE;
-    while (!g_unloading) {
-        if (change == INVALID_HANDLE_VALUE) {
-            change = FindFirstChangeNotificationW(
-                dir.c_str(), FALSE,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
-            // What was written before the watch began.
-            if (change != INVALID_HANDLE_VALUE) PostPrefsCheck();
-        }
-        bool watching = change != INVALID_HANDLE_VALUE;
-        Woke woke = WaitOrUnload(change, watching ? INFINITE : kWatchRetryMs);
-        if (woke == Woke::kUnload) break;
-        if (woke == Woke::kTimeout) {
-            if (!watching) continue;  // no folder yet
-            // The wait itself failed: the watch is set up again, after a while.
-            FindCloseChangeNotification(change);
-            change = INVALID_HANDLE_VALUE;
-            if (WaitOrUnload(nullptr, kWatchRetryMs) == Woke::kUnload) break;
-            continue;
-        }
-        // The watch is set again before the file is read, so a change made while it is read
-        // tells of itself.
-        bool stop = false;
-        for (uint64_t since = GetTickCount64();;) {
-            if (!FindNextChangeNotification(change)) {
-                FindCloseChangeNotification(change);  // the folder went: look for it again
-                change = INVALID_HANDLE_VALUE;
-                break;
-            }
-            if (GetTickCount64() - since >= kWatchBusyMs) break;
-            if (WaitOrUnload(nullptr, kWatchSettleMs) == Woke::kUnload) {
-                stop = true;
-                break;
-            }
-            if (WaitForSingleObject(change, 0) != WAIT_OBJECT_0) break;  // quiet since
-        }
-        if (stop) break;
-        PostPrefsCheck();
-    }
-    if (change != INVALID_HANDLE_VALUE) FindCloseChangeNotification(change);
-    if (self) FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
-    return 0;
-}
-
-// On the taskbar thread, once it can be posted to. Without the unload's event the thread
-// could not be told to end, so nothing watches then and the file is looked at each second.
-void StartWatch() {
-    if (g_watchThread || !g_unloadEvent) return;
-    HMODULE self = HoldSelf();  // as a worker's: StopWatch waits for the thread only so long
-    g_watchThread = CreateThread(nullptr, 0, WatchMain, self, 0, nullptr);
-    if (g_watchThread) return;
-    Wh_Log(L"prefs.json not watched: %u", GetLastError());
-    if (self) FreeLibrary(self);
-}
-
-// Before the mod's code goes, after g_unloadEvent is set: the thread only ever waits, so it
-// ends at once.
-void StopWatch() {
-    if (!g_watchThread) return;
-    if (WaitForSingleObject(g_watchThread, 5000) == WAIT_TIMEOUT) Wh_Log(L"prefs watch still busy");
-    CloseHandle(g_watchThread);
-    g_watchThread = nullptr;
-}
-
 // What the icons show or how they look changed (the settings, a right click): the
 // widgets draw again, PillTaskbar's islands hear of it, and the open settings page
 // shows it.
@@ -4594,28 +3869,32 @@ void OnShowChanged() {
 }
 
 void Start() {
-    g_queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
-    if (!g_queue) {
+    if (!g_thread.Take()) {
         Wh_Log(L"no dispatcher queue on the taskbar thread");
         return;
     }
     LoadPrefs();
     g_look = ReadLook();
+    MixTones();
     RefreshAccent();
-    CreateFlyoutWindow();
+    if (!g_rule.Start(ThisModule(), kFlyoutClass, [] {
+            if (!g_unloading) ClosePanel();
+        }))
+        Wh_Log(L"no flyout window: %u", GetLastError());
     g_mem = ReadMem();
     g_percent = int(g_mem.percent + 0.5);
     ReadCpu();  // the first reading, for the first tick to compare with
     PlaceWidgets();
     PublishFigures();
-    g_timer = g_queue.CreateTimer();
+    auto queue = g_thread.Queue();
+    g_timer = queue.CreateTimer();
     g_timer.Interval(std::chrono::seconds(g_refreshSeconds));
-    Hold(g_timerHandlers, g_timer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { Tick(); }));
+    ui::Keep(g_timerHandlers, g_timer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { Tick(); }));
     g_timer.Start();
-    g_prefsTimer = g_queue.CreateTimer();
-    Hold(g_timerHandlers, g_prefsTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { CheckPrefsChanged(); }));
-    StartWatch();
-    PacePrefsTimer();  // sets the interval and starts it
+    g_prefsTimer = queue.CreateTimer();
+    g_prefsTimer.Interval(std::chrono::seconds(1));
+    ui::Keep(g_timerHandlers, g_prefsTimer.Tick(winrt::auto_revoke, [](auto&&, auto&&) { CheckPrefsChanged(); }));
+    PacePrefsTimer();
 }
 
 // Everything this DLL handed to XAML or the dispatcher is revoked or dropped here, on the
@@ -4627,13 +3906,24 @@ void Stop() {
     g_timer = nullptr;
     g_prefsTimer = nullptr;
     ClosePanel();
-    DestroyFlyoutWindow();
+    g_rule.Stop();
     PublishFigures(true);
-    for (auto& w : g_widgets) RemoveWidget(*w);
+    for (auto& w : g_widgets) {
+        try {
+            RemoveWidget(*w);
+        } catch (...) {  // its taskbar's XAML is gone already
+            Wh_Log(L"widget not taken out: %08X", winrt::to_hresult());
+        }
+    }
     g_widgets.clear();
     DropSharedBrushes();
-    g_queue = nullptr;
 }
+
+// The whole unload has 8 s (kRuntimeUnloadMs in PillTaskbar's common/addon_protocol.h): the
+// worker threads get what is left of the first six, the posted work a second after them, and
+// the runtime's own waits the last one.
+constexpr DWORD kWorkersMs = 6000, kPostedMs = 1000;
+uint64_t g_unloadAt = 0;  // GetTickCount64 as the unload began
 
 }  // namespace
 
@@ -4649,43 +3939,41 @@ BOOL Wh_ModInit() {
 
 void Wh_ModAfterInit() {
     Wh_Log(L">");
-    RunOn(PrimaryTaskbar(), Start);
+    bloom::tray::StartOn<Start>(PrimaryTaskbar());
     Worker([] { CheckHelper(); });
 }
 
 void Wh_ModBeforeUninit() {
     Wh_Log(L">");
+    g_unloadAt = GetTickCount64();
     g_unloading = true;
     if (g_unloadEvent) SetEvent(g_unloadEvent);  // wakes every thread that waits with WaitOrUnload
-    StopWatch();  // before Stop lets the queue it posts to go
-    RunOn(PrimaryTaskbar(), Stop);
-    if (g_subclassed) {
-        WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_subclassed, TaskbarSubclass);
-        g_subclassed = nullptr;
-    }
+    g_thread.Finish(Stop);
 }
 
 void Wh_ModUninit() {
     Wh_Log(L">");
-    for (int i = 0; g_pending > 0 && i < 700; i++) Sleep(10);  // workers poll g_unloading
-    // The dispatcher releases a posted task just after it has run; the taskbar thread
-    // answers a sent message only once it is back in its message loop, past that.
-    if (HWND taskbar = PrimaryTaskbar())
-        SendMessageTimeoutW(taskbar, WM_NULL, 0, 0, SMTO_BLOCK | SMTO_ABORTIFHUNG, 1000, nullptr);
+    while (g_pending > 0 && GetTickCount64() - g_unloadAt < kWorkersMs) Sleep(10);  // workers look at g_unloading
+    g_thread.Drain(kPostedMs);
     if (g_pending <= 0 && g_unloadEvent) {
         CloseHandle(g_unloadEvent);
         g_unloadEvent = nullptr;
     }
 }
 
+void Bloom_PrefsChanged() {
+    bloom::tray::PostPrefs(g_thread, CheckPrefsChanged);
+}
+
 BOOL Wh_ModSettingsChanged(BOOL* bReload) {
     *bReload = FALSE;
     int seconds = Clamped(L"widget.refreshSeconds", 1, 10);
-    Look look = ReadLook();
-    RunOn(PrimaryTaskbar(), [seconds, look] {
+    Appearance look = ReadLook();
+    g_thread.Post([seconds, look] {
         g_refreshSeconds = seconds;
         if (g_timer) g_timer.Interval(std::chrono::seconds(seconds));
         g_look = look;
+        MixTones();
         for (auto& w : g_widgets) PaintWidget(*w, true);
         PublishFigures();
         ClosePanel();  // the window opens again in the new look

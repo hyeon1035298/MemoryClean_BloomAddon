@@ -2,10 +2,10 @@
 
 [한국어](README.ko.md)
 
-An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts a small RAM module next to the taskbar clock. It shows how much memory is in use, or the CPU use, or both as two icons; a right click on the icon switches memory and CPU. Clicking it opens a window with two tabs:
+An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts a small RAM module next to the taskbar clock. It shows memory use, CPU use, or both as two icons, and right-clicking the icon switches between memory and CPU. Clicking it opens a window with two pages.
 
 - **Clean**: free memory now, choose which areas to clean, and clean automatically when use passes a percent or every few minutes.
-- **Programs**: the running programs sorted by memory or CPU, with a button to end one. The list and the CPU readings are taken only while this tab is open.
+- **Programs**: running programs sorted by memory or CPU, with a button to end one. The list and CPU readings are taken only while this page is open. In Bloom's Default theme the pages are two tabs, while in Glass the list opens from the icon beside the gear.
 
 Programs on the exclusion list keep their memory when the add-on cleans; Bloom is on it from the start. The gear opens the settings: what the icon shows and its style, the areas, automatic cleaning, exclusions and the helper.
 
@@ -48,7 +48,7 @@ Bloom's settings page for the add-on has the look and the refresh interval:
 |---|---|---|
 | `pill.theme` | `system` (the taskbar's theme) | `dark`, `light` |
 | `pill.glass` | `true` | `false` (an opaque window, no blur) |
-| `pill.uiStyle` | `default` | `dew` (the window in Bloom's Dew style) |
+| `pill.uiStyle` | `default` | `default` (Default) or `dew` (Glass) |
 | `widget.refreshSeconds` | `2` | 1 to 10 |
 
 Bloom sets the theme, glass and style to its own. Everything else (areas, automatic cleaning, exclusions, icon style) is in the add-on's own window and is kept in `%LOCALAPPDATA%\Bloom\addons\memory-clean\prefs.json`.
