@@ -45,7 +45,7 @@ helper=0
 for t in "${targets[@]}"; do
     case "$t" in
         helper) helper=1 ;;
-        all|mod) helper=1; pill+=("$t") ;;
+        all|mod|widget) helper=1; pill+=("$t") ;;
         *) pill+=("$t") ;;
     esac
 done

@@ -147,7 +147,7 @@
             "zh": "右键点击图标也可在内存与 CPU 之间切换"
           },
           "easy": {
-            "name": { "ko": "보일 값", "en": "Value to show", "ja": "表示する値", "zh": "显示数值" },
+            "name": { "ko": "아이콘에 보일 값", "en": "Value on the icon", "ja": "アイコンに表示する値", "zh": "图标显示的值" },
             "about": {
               "ko": "아이콘을 오른쪽 클릭해도 바뀝니다",
               "en": "Right-clicking the icon also switches it",
@@ -243,7 +243,15 @@
           "min": 50,
           "max": 99,
           "name": { "ko": "기준 사용률 (%)", "en": "Usage threshold (%)", "ja": "基準使用率 (%)", "zh": "触发使用率 (%)" },
-          "easy": { "name": { "ko": "기준", "en": "Threshold", "ja": "基準", "zh": "阈值" }, "when": { "key": "auto.percentOn" } }
+          "easy": {
+            "name": {
+              "ko": "정리를 시작할 사용률",
+              "en": "Usage that starts a cleanup",
+              "ja": "整理を始める使用率",
+              "zh": "开始清理的使用率"
+            },
+            "when": { "key": "auto.percentOn" }
+          }
         },
         {
           "key": "auto.intervalOn",
@@ -328,10 +336,10 @@
           ],
           "name": { "ko": "테마", "en": "Theme", "ja": "テーマ", "zh": "主题" },
           "about": {
-            "ko": "위젯과 창의 라이트·다크. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다",
-            "en": "Light or dark theme for the widget and window. When used as a Bloom add-on, it follows Bloom's theme",
-            "ja": "ウィジェットとウィンドウのライト・ダークテーマ。Bloom アドオンとして使用する場合は Bloom のテーマに従います",
-            "zh": "小组件与窗口的浅色或深色主题。作为 Bloom 插件使用时将跟随 Bloom 的主题"
+            "ko": "위젯과 창의 라이트와 다크 테마입니다. Bloom 애드온으로 쓰면 Bloom의 테마를 따릅니다",
+            "en": "Light or dark theme for the widget and window. Follows Bloom's theme when used as a Bloom add-on",
+            "ja": "ウィジェットとウィンドウのライトとダークテーマです。Bloom アドオンとして使うときは Bloom のテーマに従います",
+            "zh": "小组件与窗口的浅色或深色主题。作为 Bloom 插件使用时跟随 Bloom 的主题"
           }
         },
         {
@@ -352,7 +360,7 @@
           "default": "default",
           "options": [
             { "value": "default", "name": { "ko": "기본", "en": "Default", "ja": "デフォルト", "zh": "默认" } },
-            { "value": "dew", "name": { "ko": "이슬", "en": "Dew", "ja": "朝露", "zh": "晨露" } }
+            { "value": "dew", "name": { "ko": "글래스", "en": "Glass", "ja": "ガラス", "zh": "玻璃" } }
           ],
           "name": { "ko": "스타일", "en": "Style", "ja": "スタイル", "zh": "风格" },
           "about": {
