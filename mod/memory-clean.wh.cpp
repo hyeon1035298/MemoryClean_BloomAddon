@@ -2101,7 +2101,9 @@ wuxc::Grid SearchField(const bloom::Look& look,
                        const std::wstring& words,
                        std::function<void(const std::wstring&)> changed,
                        bool focus = false) {
-    auto plate = ui::MakePlate(look.field, bloom::Corner(look, float(height)), -60, height);
+    bloom::Surface field = look.field;
+    if (!field.Lined()) field.Ring(look.line);
+    auto plate = ui::MakePlate(field, bloom::Corner(look, float(height)), -60, height);
     auto row = ui::Columns({0, -1}, 8);
     row.Margin({12, 0, 12, 0});
     row.Children().Append(ui::Glyph(kGlyphSearch, 13, look.quiet));
@@ -2714,7 +2716,7 @@ void AddKill(Row& r) {
     ui::Keep(r.handlers, r.kill.root.LostFocus(winrt::auto_revoke, [focus](auto&&, auto&&) { focus(false); }));
 }
 
-// Cancel has the plain look; ending cannot be undone, so it is red.
+// Ending cannot be undone: it stands by itself on the left in red words, and Cancel, which is safe, is the bright one.
 void AddQuestion(Row& r) {
     const bloom::Look& look = *g_panel->look;
     const bloom::Tones& tones = *g_panel->tones;
@@ -2739,10 +2741,9 @@ void AddQuestion(Row& r) {
                     look.type.note));
     question.Children().Append(ui::InColumn(words, 1));
     stack.Children().Append(question);
-    auto buttons = ui::HStack(8);
-    buttons.HorizontalAlignment(wux::HorizontalAlignment::Right);
+    auto buttons = ui::Columns({0, -1, 0}, 8);
     auto no = ui::MakeButton(
-        r.handlers, look, tones, ui::Kind::kPlain, L"", T(L"취소", L"Cancel"),
+        r.handlers, look, tones, ui::Kind::kMain, L"", T(L"취소", L"Cancel"),
         [key = r.key] {
             if (Row* row = FindRow(key)) {
                 bool keyboard = row->cancel.FocusState() == wux::FocusState::Keyboard;
@@ -2765,8 +2766,8 @@ void AddQuestion(Row& r) {
     r.cancel = no.root;
     r.confirm = yes.root;
     r.yesText = yes.label;
-    buttons.Children().Append(no.root);
     buttons.Children().Append(yes.root);
+    buttons.Children().Append(ui::InColumn(no.root, 2));
     stack.Children().Append(buttons);
     r.ask.Children().Append(stack);
 }
