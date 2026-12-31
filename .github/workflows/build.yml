@@ -86,7 +86,7 @@ jobs:
           mkdir -p "$out"
           cp LICENSE "$out/"
           for f in MemoryCleanHost.exe MemoryCleanRuntime.dll MemoryClean.dll MemoryCleanHelper.exe symbols.txt symbols-meta.txt port-sources.txt \
-                   settings.schema.json addon.json THIRD_PARTY.md THIRD_PARTY_NOTICES.txt SOURCE.txt; do
+                   BloomWidget.exe settings.schema.json addon.json THIRD_PARTY.md THIRD_PARTY_NOTICES.txt SOURCE.txt; do
             if [ -f "build/addon/$f" ]; then
               cp "build/addon/$f" "$out/"
             elif [ "$f" != SOURCE.txt ]; then
