@@ -9,7 +9,7 @@
 
 제외 목록에 넣은 프로그램은 정리할 때 메모리를 비우지 않습니다. Bloom은 처음부터 들어 있습니다. 톱니바퀴는 설정(표시 항목과 아이콘 모양, 영역, 자동 정리, 제외, 도우미)을 엽니다.
 
-[PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)의 독립형 작업표시줄에서는 아이콘이 시계 옆에 놓입니다. Windows 작업표시줄과 PillTaskbar 호환 모드에서는 알림 영역에 나오며, 숨겨진 아이콘 안에 있다면 시계 옆으로 끌어다 놓으세요. PillTaskbar를 켜 두지 않아도 됩니다. 애드온은 별도 프로그램으로 실행되어 파일 탐색기에 코드를 넣지 않습니다. Bloom이 PillTaskbar의 작은 호스트 프로그램을 실행하면 호스트가 애드온을 켜고 계속 지켜봅니다.
+[PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)의 독립형 작업표시줄에서는 아이콘이 시계 옆에 놓입니다. Windows 작업표시줄과 PillTaskbar 호환 모드에서는 시계 옆 알림 영역에 저절로 나옵니다. 숨겨진 아이콘 안으로 옮겨 두면 업데이트한 뒤에도 그대로 숨어 있습니다. PillTaskbar를 켜 두지 않아도 됩니다. 애드온은 별도 프로그램으로 실행되어 파일 탐색기에 코드를 넣지 않습니다. Bloom이 PillTaskbar의 작은 호스트 프로그램을 실행하면 호스트가 애드온을 켜고 계속 지켜봅니다.
 
 PillTaskbar와 자동 숨김 작업표시줄을 쓰면, 작업표시줄이 들어가 있는 동안 PillTaskbar 아일랜드에도 메모리와 CPU 사용률을 이 아이콘으로 보여 줄 수 있습니다. 가운데 아일랜드, 또는 화면 왼쪽이나 오른쪽 모서리의 아일랜드 중 어디에 둘지는 PillTaskbar 아일랜드 설정에서 고릅니다.
 

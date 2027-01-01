@@ -9,7 +9,7 @@ An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that p
 
 Programs on the exclusion list keep their memory when the add-on cleans; Bloom is on it from the start. The gear opens the settings: what the icon shows and its style, the areas, automatic cleaning, exclusions and the helper.
 
-On [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)'s standalone taskbar, the icon sits next to the clock. On the Windows taskbar and in PillTaskbar's compatibility mode, it appears in the notification area. If Windows hides it, drag it out of hidden icons next to the clock. PillTaskbar does not need to be on. The add-on runs as its own program and adds no code to File Explorer. Bloom launches a small host program from PillTaskbar, which starts the add-on and keeps it running.
+On [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)'s standalone taskbar, the icon sits next to the clock. On the Windows taskbar and in PillTaskbar compatibility mode, the icon appears in the notification area beside the clock on its own. If you move it into hidden icons, it stays hidden even after an update. PillTaskbar does not need to be on. The add-on runs as its own program and adds no code to File Explorer. Bloom launches a small host program from PillTaskbar, which starts the add-on and keeps it running.
 
 With PillTaskbar and an auto-hide taskbar, PillTaskbar's islands can show the memory and CPU use as these icons too, in the middle island or one in the left or right corner (PillTaskbar's island settings).
 
