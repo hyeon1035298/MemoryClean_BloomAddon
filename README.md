@@ -2,22 +2,21 @@
 
 [한국어](README.ko.md)
 
-An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts a small RAM module next to the taskbar clock. It shows memory use, CPU use, or both as two icons, and right-clicking the icon switches between memory and CPU. Clicking it opens a window with two pages.
+An add-on for the [Bloom](https://github.com/hyeon1035298/Bloom) launcher that puts a small RAM module on the taskbar. It shows memory use, CPU use, or both as two icons. Right-click the icon to switch between memory and CPU, or click it to open a two-page window.
 
 - **Clean**: free memory now, choose which areas to clean, and clean automatically when use passes a percent or every few minutes.
 - **Programs**: running programs sorted by memory or CPU, with a button to end one. The list and CPU readings are taken only while this page is open. In Bloom's Default theme the pages are two tabs, while in Glass the list opens from the icon beside the gear.
 
 Programs on the exclusion list keep their memory when the add-on cleans; Bloom is on it from the start. The gear opens the settings: what the icon shows and its style, the areas, automatic cleaning, exclusions and the helper.
 
-It works on the plain Windows 11 taskbar and on a taskbar restyled by [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon). The add-on runtime and host from PillTaskbar load it into Explorer; PillTaskbar itself does not have to be on.
+On [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)'s standalone taskbar, the icon sits next to the clock. On the Windows taskbar and in PillTaskbar's compatibility mode, it appears in the notification area. If Windows hides it, drag it out of hidden icons next to the clock. PillTaskbar does not need to be on. The add-on runs as its own program and adds no code to File Explorer. Bloom launches a small host program from PillTaskbar, which starts the add-on and keeps it running.
 
 With PillTaskbar and an auto-hide taskbar, PillTaskbar's islands can show the memory and CPU use as these icons too, in the middle island or one in the left or right corner (PillTaskbar's island settings).
 
 ## Requirements
 
 - Windows 11, 64-bit
-- Bloom 0.19.0 or later
-- An internet connection on the first start (see below)
+- Bloom 2.0.0 or later
 
 ## Install
 
@@ -26,10 +25,6 @@ With PillTaskbar and an auto-hide taskbar, PillTaskbar's islands can show the me
 3. Restart Bloom, open Settings › Add-ons and turn on "Memory Clean".
 
 Bloom checks every file against the SHA-256 hashes in `addon.json` before it starts the add-on. To remove the add-on, uninstall the helper first if you installed it (gear › helper), then turn the add-on off and delete the folder.
-
-### First start
-
-The add-on finds the taskbar's XAML through internal functions of `taskbar.dll`, so the host needs that DLL's symbols. On the first start, and again after a Windows update changes the DLL, it downloads the matching public symbol file from Microsoft's symbol server and keeps only the offsets. Nothing from Microsoft ships with the add-on.
 
 ### The helper (optional)
 
@@ -75,4 +70,4 @@ The add-on is free software under the GNU General Public License, version 3 only
 
 The runtime and host bundle MinHook (BSD-2-Clause) and Zydis (MIT). Credits and license texts are in `THIRD_PARTY.md` and, in the release zip, `THIRD_PARTY_NOTICES.txt`.
 
-This program comes with no warranty. It patches code inside explorer.exe and can end programs and clear system memory lists, so use it at your own risk. Windows is a trademark of Microsoft. This project is not affiliated with Microsoft or with Mem Reduct.
+This program comes with no warranty. It can end programs and clear system memory lists, so use it at your own risk. Windows is a trademark of Microsoft, and this project is not affiliated with Microsoft or Mem Reduct.

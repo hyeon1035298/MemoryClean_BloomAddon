@@ -2,22 +2,21 @@
 
 [English](README.md)
 
-[Bloom](https://github.com/hyeon1035298/Bloom) 런처용 애드온입니다. 작업표시줄 시계 옆에 작은 RAM 모듈을 두고 메모리 사용률이나 CPU 사용률, 또는 둘 다를 아이콘 두 개로 보여 줍니다. 아이콘을 우클릭하면 메모리와 CPU가 바뀝니다. 누르면 화면 두 개짜리 창이 열립니다.
+[Bloom](https://github.com/hyeon1035298/Bloom) 런처용 애드온입니다. 작업표시줄에 작은 RAM 모듈을 띄워 메모리나 CPU 사용률, 또는 둘 다를 아이콘 두 개로 보여 줍니다. 아이콘을 오른쪽 클릭하면 메모리와 CPU가 바뀌고, 클릭하면 화면 두 개짜리 창이 열립니다.
 
 - **정리**: 지금 메모리를 비우고, 비울 영역을 고르고, 사용률이 일정 비율을 넘거나 몇 분마다 자동으로 정리합니다.
 - **프로그램**: 실행 중인 프로그램을 메모리나 CPU 순으로 보여 주고 끝낼 수 있습니다. 목록과 CPU는 이 화면이 열려 있을 때만 읽습니다. Bloom의 기본 테마에서는 두 화면이 탭이고, 글래스에서는 톱니바퀴 옆 아이콘으로 목록을 엽니다.
 
 제외 목록에 넣은 프로그램은 정리할 때 메모리를 비우지 않습니다. Bloom은 처음부터 들어 있습니다. 톱니바퀴는 설정(표시 항목과 아이콘 모양, 영역, 자동 정리, 제외, 도우미)을 엽니다.
 
-Windows 11 기본 작업표시줄에서도, [PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)로 바꾼 작업표시줄에서도 동작합니다. PillTaskbar의 애드온 런타임과 호스트가 이 애드온을 탐색기에 올리며, PillTaskbar 애드온을 켤 필요는 없습니다.
+[PillTaskbar](https://github.com/hyeon1035298/PillTaskbar_BloomAddon)의 독립형 작업표시줄에서는 아이콘이 시계 옆에 놓입니다. Windows 작업표시줄과 PillTaskbar 호환 모드에서는 알림 영역에 나오며, 숨겨진 아이콘 안에 있다면 시계 옆으로 끌어다 놓으세요. PillTaskbar를 켜 두지 않아도 됩니다. 애드온은 별도 프로그램으로 실행되어 파일 탐색기에 코드를 넣지 않습니다. Bloom이 PillTaskbar의 작은 호스트 프로그램을 실행하면 호스트가 애드온을 켜고 계속 지켜봅니다.
 
 PillTaskbar와 자동 숨김 작업표시줄을 쓰면, 작업표시줄이 들어가 있는 동안 PillTaskbar 아일랜드에도 메모리와 CPU 사용률을 이 아이콘으로 보여 줄 수 있습니다. 가운데 아일랜드, 또는 화면 왼쪽이나 오른쪽 모서리의 아일랜드 중 어디에 둘지는 PillTaskbar 아일랜드 설정에서 고릅니다.
 
 ## 필요한 것
 
 - Windows 11, 64비트
-- Bloom 0.19.0 이상
-- 처음 켤 때 인터넷 연결(Microsoft 기호 파일을 받아 필요한 위치만 남깁니다)
+- Bloom 2.0.0 이상
 
 ## 설치
 
@@ -46,4 +45,4 @@ Bloom의 애드온 설정 화면에는 테마(`pill.theme`, Windows 작업표시
 
 ## 라이선스
 
-GNU General Public License 3.0 only(`LICENSE`). 출처와 라이선스 전문은 `THIRD_PARTY.md`에 있습니다. 보증은 없습니다. 탐색기(explorer.exe) 안의 코드를 바꾸고 프로그램을 끝내거나 시스템 메모리 목록을 비우므로 본인 책임으로 쓰세요. Microsoft, Mem Reduct와 관계없는 프로젝트입니다.
+GNU General Public License 3.0 only(`LICENSE`). 출처와 라이선스 전문은 `THIRD_PARTY.md`에 있습니다. 보증은 없습니다. 프로그램을 끝내거나 시스템 메모리 목록을 비우므로 본인 책임 아래 쓰세요. Microsoft, Mem Reduct와 관계가 없는 프로젝트입니다.
